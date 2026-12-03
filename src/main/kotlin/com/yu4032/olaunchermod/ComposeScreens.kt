@@ -292,6 +292,7 @@ private fun MarginPage(onBack: () -> Unit) {
                 label = { Text("竖屏布局") }
             )
         }
+        DockPositionSettings(portrait)
         DockGeometrySettings(portrait)
         SettingsSurface("工作区边距", "单位 dp · -600～600。0 为系统原始距离；上下值按当前屏幕剩余空间适配。") {
             for (axis in 0..2) {
@@ -468,4 +469,50 @@ private fun DockDimension(label: String, value: Int, limit: Int, enabled: Boolea
     }
     Slider(value = value.toFloat(), onValueChange = { onChange(it.roundToInt()) },
         valueRange = -limit.toFloat()..limit.toFloat(), enabled = enabled)
+}
+
+@Composable
+private fun DockPositionSettings(portrait: Boolean) {
+    var saved by remember { mutableStateOf<DockOffsetConfig?>(null) }
+    var draft by remember { mutableStateOf(DockOffsetConfig.DEFAULT) }
+    var saving by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf("正在读取 Dock 位置…") }
+    val scope = rememberCoroutineScope()
+    LaunchedEffect(Unit) {
+        val raw = RootBridge.readChecked(RootBridge.DOCK_POSITION)
+        val parsed = raw?.let { text -> runCatching {
+            if (text.isBlank()) DockOffsetConfig.DEFAULT else DockOffsetConfig.parse(text)
+        }.getOrNull() }
+        if (parsed != null) {
+            saved = parsed
+            draft = parsed
+        }
+        status = when {
+            raw == null -> "无法读取配置，请检查 Root 授权。"
+            parsed == null -> "位置配置格式无效，未覆盖。"
+            else -> ""
+        }
+    }
+    val editable = saved != null && !saving
+    val value = draft.get(portrait)
+    SettingsSurface("Dock 位置", "移动整个 Dock：正值下移，负值上移；与底板尺寸独立。") {
+        DockDimension("垂直位移", value, DockOffsetConfig.LIMIT_DP, editable) {
+            draft = draft.with(portrait, it)
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(enabled = editable && value != 0,
+                onClick = { draft = draft.resetOrientation(portrait) }) { Text("重置当前方向") }
+            Button(enabled = editable && saved != draft, onClick = {
+                val snapshot = draft
+                saving = true
+                scope.launch {
+                    val ok = RootBridge.saveDockPosition(snapshot)
+                    if (ok) saved = snapshot
+                    status = if (ok) "已保存，桌面重新启动后生效。" else "保存或重启桌面失败。"
+                    saving = false
+                }
+            }) { Text(if (saving) "正在保存…" else "应用位置") }
+        }
+        if (status.isNotEmpty()) Text(status, style = MaterialTheme.typography.bodySmall)
+    }
 }

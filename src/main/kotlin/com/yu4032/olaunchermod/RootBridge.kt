@@ -8,6 +8,7 @@ internal object RootBridge {
     const val DIR = "/storage/emulated/0/Android/data/com.android.launcher/files"
     const val GRID = "$DIR/launcher_grid"
     const val MARGINS = "$DIR/launcher_workspace_margins"
+    const val DOCK_POSITION = "$DIR/launcher_dock_offset"
     const val DOCK_GEOMETRY = "$DIR/${DockGeometry.FILE_NAME}"
     private const val INDICATOR = "$DIR/${IndicatorActivityConfig.FILE_NAME}"
 
@@ -75,15 +76,20 @@ internal object RootBridge {
                     "&& am force-stop com.android.launcher").ok
         }
 
-    suspend fun saveDockGeometry(config: DockGeometry): Boolean = withContext(Dispatchers.IO) {
-        val content = config.serialize()
+    suspend fun saveDockGeometry(config: DockGeometry): Boolean =
+        saveDockSetting(DOCK_GEOMETRY, config.serialize())
+
+    suspend fun saveDockPosition(config: DockOffsetConfig): Boolean =
+        saveDockSetting(DOCK_POSITION, config.serialize())
+
+    private suspend fun saveDockSetting(path: String, content: String): Boolean = withContext(Dispatchers.IO) {
         execute("""
             mkdir -p '$DIR' &&
-            temp=${'$'}(mktemp '$DIR/.dock_geometry.XXXXXX') &&
+            temp=${'$'}(mktemp '$DIR/.dock_setting.XXXXXX') &&
             trap 'rm -f "${'$'}temp"' EXIT &&
             printf '%s\n' '$content' > "${'$'}temp" &&
             chmod 644 "${'$'}temp" &&
-            mv -f "${'$'}temp" '$DOCK_GEOMETRY' &&
+            mv -f "${'$'}temp" '$path' &&
             am force-stop com.android.launcher
         """.trimIndent()).ok
     }

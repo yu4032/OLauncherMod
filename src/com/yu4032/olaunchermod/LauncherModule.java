@@ -44,6 +44,10 @@ public final class LauncherModule extends XposedModule {
 
     private static final File DOCK_GEOMETRY_FILE =
             new File(new File(CONFIG_FILE).getParentFile(), DockGeometry.FILE_NAME);
+    private static final File DOCK_POSITION_FILE =
+            new File(new File(CONFIG_FILE).getParentFile(), "launcher_dock_offset");
+    private DockOffsetConfig dockOffset = DockOffsetConfig.DEFAULT;
+    private String lastDockReport = "";
     private DockGeometry dockGeometry = DockGeometry.DEFAULT;
 
     private volatile int requestedColumns;
@@ -66,6 +70,13 @@ public final class LauncherModule extends XposedModule {
     private synchronized void refresh() {
         if (configInitialized) return;
         configInitialized = true;
+        try (BufferedReader reader = new BufferedReader(new FileReader(DOCK_POSITION_FILE))) {
+            dockOffset = DockOffsetConfig.parse(reader.readLine());
+        } catch (java.io.FileNotFoundException ignored) {
+            // No Dock position override.
+        } catch (Exception error) {
+            log(Log.WARN, TAG, "invalid Dock position; leaving native position: " + error);
+        }
         try (BufferedReader reader = new BufferedReader(new FileReader(DOCK_GEOMETRY_FILE))) {
             dockGeometry = DockGeometry.parse(reader.readLine());
         } catch (java.io.FileNotFoundException ignored) {
@@ -697,6 +708,103 @@ public final class LauncherModule extends XposedModule {
         log(Log.INFO, TAG, "workspace viewport: " + value.replace('\n', ' '));
     }
 
+    private synchronized void recordDockState(Context context,
+            DockOffsetConfig offset, int nativeBottom, int actualBottom,
+            boolean isPortrait) {
+        String value = "orientation=" + (isPortrait ? "portrait" : "landscape") + "\n"
+                + "configured_dp=" + offset.serialize() + "\n"
+                + "native_bottom_px=" + nativeBottom + "\n"
+                + "actual_bottom_px=" + actualBottom + "\n";
+        if (value.equals(lastDockReport)) return;
+
+        try {
+            File dir = context.getExternalFilesDir(null);
+            if (dir != null) {
+                try (java.io.FileOutputStream output = new java.io.FileOutputStream(
+                        new File(dir, "launcher_dock_status"))) {
+                    output.write(value.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    lastDockReport = value;
+                }
+            }
+        } catch (Throwable error) {
+            log(Log.WARN, TAG, "dock status unavailable: " + error);
+        }
+        log(Log.INFO, TAG, "dock offset " + value.replace('\n', ' '));
+    }
+
+    private void installDockOffsetHook(ClassLoader loader) {
+        try {
+            Class<?> deviceProfile = Class.forName(
+                    "com.android.launcher3.DeviceProfile", false, loader);
+            java.lang.reflect.Field hotseatParamField =
+                    deviceProfile.getDeclaredField("mHotseatParam");
+            Class<?> hotseatParamClass = hotseatParamField.getType();
+            Method computeBottomMargin = HookSymbols.method(hotseatParamClass, "e",
+                    int.class, false, true, boolean.class);
+            hook(computeBottomMargin).intercept(chain -> {
+                int nativeBottom = (Integer) chain.proceed();
+                refresh();
+                DockOffsetConfig offset = dockOffset;
+                if (offset.isDefault()) return nativeBottom;
+                Context context = launcherContext(loader);
+                if (context == null) return nativeBottom;
+                try {
+                    android.util.DisplayMetrics metrics =
+                            context.getResources().getDisplayMetrics();
+                    int[] axes = GridOrientation.current(context, 8, 4, 8, 4);
+                    boolean isPortrait = axes[0] == 4;
+                    int adjusted = offset.adjustBottomMargin(
+                            nativeBottom, metrics.density, 0,
+                            metrics.heightPixels, isPortrait);
+                    recordDockState(context, offset, nativeBottom, adjusted, isPortrait);
+                    return adjusted;
+                } catch (Throwable error) {
+                    log(Log.ERROR, TAG, "dock offset computation failed: " + error);
+                    return nativeBottom;
+                }
+            });
+            log(Log.INFO, TAG, "dock vertical offset hook installed ("
+                    + hotseatParamClass.getName() + "#" + computeBottomMargin.getName() + ")");
+        } catch (Throwable error) {
+            log(Log.ERROR, TAG, "dock vertical offset hook failed: " + error);
+        }
+
+        try {
+            Class<?> taskbarUtils = Class.forName(
+                    "com.android.launcher3.taskbar.TaskbarUtils", false, loader);
+            Method specHeight = HookSymbols.method(taskbarUtils,
+                    "getTaskbarWindowSpecHeight", int.class, true, false, Context.class);
+            hook(specHeight).intercept(chain -> {
+                int baseHeight = (Integer) chain.proceed();
+                refresh();
+                DockOffsetConfig offset = dockOffset;
+                if (offset.isDefault()) return baseHeight;
+                Context argCtx = !chain.getArgs().isEmpty() && chain.getArgs().get(0) instanceof Context
+                        ? (Context) chain.getArgs().get(0) : null;
+                Context context = argCtx != null ? argCtx : launcherContext(loader);
+                if (context == null) return baseHeight;
+                try {
+                    android.util.DisplayMetrics metrics =
+                            context.getResources().getDisplayMetrics();
+                    int[] axes = GridOrientation.current(context, 8, 4, 8, 4);
+                    boolean isPortrait = axes[0] == 4;
+                    int offsetDp = offset.get(isPortrait);
+                    if (offsetDp < 0) {
+                        int extraPx = Math.round(-offsetDp * metrics.density);
+                        return Math.min(metrics.heightPixels, baseHeight + extraPx);
+                    }
+                } catch (Throwable error) {
+                    log(Log.WARN, TAG, "taskbar window height adjust failed: " + error);
+                }
+                return baseHeight;
+            });
+            log(Log.INFO, TAG, "taskbar window height guard installed");
+        } catch (Throwable error) {
+            log(Log.WARN, TAG, "taskbar window height guard unavailable: " + error);
+        }
+    }
+
+
     private synchronized void recordMarginState(Context context,
             WorkspaceMarginConfig margins, int[] original, int[] actual,
             boolean isPortrait) {
@@ -794,6 +902,7 @@ public final class LauncherModule extends XposedModule {
         // The previous global early-return disabled a working workspace grid.
         if (requestedColumns > 0) preflightVisualGridSymbols(loader);
         installIndicatorActivityHook(loader);
+        if (!dockOffset.isDefault()) installDockOffsetHook(loader);
         if (dockGeometry.enabled()) {
             try {
                 new DockBackdropHook(this, dockGeometry).install(loader);

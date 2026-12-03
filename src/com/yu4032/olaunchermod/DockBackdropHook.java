@@ -2,7 +2,6 @@ package com.yu4032.olaunchermod;
 
 import android.content.res.Configuration;
 import android.graphics.Canvas;
-import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.Rect;
 import android.graphics.drawable.Drawable;
@@ -16,7 +15,7 @@ import java.util.Set;
 
 import io.github.libxposed.api.XposedModule;
 
-/** Replace only the backdrop draw inside OplusHotseat, not icon drawing or taskbar. */
+/** Clip the native Dock drawable without replacing its blur or icon drawing. */
 final class DockBackdropHook {
     private static final String TAG = "OLauncherMod";
     private final XposedModule module;
@@ -73,8 +72,13 @@ final class DockBackdropHook {
                 Frame frame = active.get();
                 if (frame == null || chain.getThisObject() != frame.drawable()
                         || !(chain.getArg(0) instanceof Canvas canvas)) return chain.proceed();
-                if (!paintBackdrop(frame, canvas)) return chain.proceed();
-                return null;
+                int restore = clipBackdrop(frame, canvas);
+                if (restore < 0) return chain.proceed();
+                try {
+                    return chain.proceed();
+                } finally {
+                    canvas.restoreToCount(restore);
+                }
             });
             module.log(Log.INFO, TAG, "Home Dock backdrop drawable: " + draw.getDeclaringClass().getName());
         } catch (ReflectiveOperationException | RuntimeException error) {
@@ -82,10 +86,10 @@ final class DockBackdropHook {
         }
     }
 
-    private boolean paintBackdrop(Frame f, Canvas canvas) {
+    private int clipBackdrop(Frame f, Canvas canvas) {
         Rect nativeBounds = f.drawable().getBounds();
         View host = f.host(), content = f.content();
-        if (nativeBounds.isEmpty() || host.getWidth() <= 0 || host.getHeight() <= 0) return false;
+        if (nativeBounds.isEmpty() || host.getWidth() <= 0 || host.getHeight() <= 0) return -1;
         Configuration config = host.getResources().getConfiguration();
         boolean portrait = config.orientation == Configuration.ORIENTATION_PORTRAIT;
         float density = host.getResources().getDisplayMetrics().density;
@@ -95,16 +99,20 @@ final class DockBackdropHook {
                 geometry.height(portrait), density, -content.getTop(), host.getHeight() - content.getTop());
         Brush brush = brushes.get();
         brush.path(x, y);
-        boolean dark = (config.uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
-        brush.paint.setColor(dark ? 0xff292b31 : 0xfff7f7fa);
-        brush.paint.setAlpha(Math.round(f.drawable().getAlpha() * (dark ? 0.80f : 0.72f)));
-        canvas.drawPath(brush.path, brush.paint);
-        return true;
+        if (x.end() <= x.start() || y.end() <= y.start()) return -1;
+        // Map native bounds onto the custom outline on the existing hardware canvas.
+        // Do not use an offscreen layer: the native backdrop node needs the wallpaper behind it.
+        int restore = canvas.save();
+        canvas.clipPath(brush.path);
+        canvas.translate(x.start(), y.start());
+        canvas.scale((x.end() - x.start()) / nativeBounds.width(),
+                (y.end() - y.start()) / nativeBounds.height());
+        canvas.translate(-nativeBounds.left, -nativeBounds.top);
+        return restore;
     }
 
     private record Frame(View host, View content, Drawable drawable) {}
     private static final class Brush implements DockGeometry.PointSink {
-        final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         final Path path = new Path();
         DockGeometry.Span lastX, lastY;
         boolean first;
