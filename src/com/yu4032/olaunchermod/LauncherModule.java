@@ -42,6 +42,10 @@ public final class LauncherModule extends XposedModule {
     private static final File INDICATOR_FILE =
             new File(new File(CONFIG_FILE).getParentFile(), IndicatorActivityConfig.FILE_NAME);
 
+    private static final File DOCK_GEOMETRY_FILE =
+            new File(new File(CONFIG_FILE).getParentFile(), DockGeometry.FILE_NAME);
+    private DockGeometry dockGeometry = DockGeometry.DEFAULT;
+
     private volatile int requestedColumns;
     private volatile int requestedRows;
     private volatile boolean keepEmptySlots = true;
@@ -62,6 +66,15 @@ public final class LauncherModule extends XposedModule {
     private synchronized void refresh() {
         if (configInitialized) return;
         configInitialized = true;
+        try (BufferedReader reader = new BufferedReader(new FileReader(DOCK_GEOMETRY_FILE))) {
+            dockGeometry = DockGeometry.parse(reader.readLine());
+        } catch (java.io.FileNotFoundException ignored) {
+            // Default Dock appearance.
+        } catch (Exception error) {
+            dockGeometry = DockGeometry.DEFAULT.withEnabled(false);
+            log(Log.WARN, TAG, "invalid Dock geometry; leaving native appearance: " + error);
+        }
+
         try (BufferedReader reader = new BufferedReader(new FileReader(INDICATOR_FILE))) {
             indicatorActivity = IndicatorActivityConfig.parse(reader.readLine());
         } catch (java.io.FileNotFoundException ignored) {
@@ -781,6 +794,14 @@ public final class LauncherModule extends XposedModule {
         // The previous global early-return disabled a working workspace grid.
         if (requestedColumns > 0) preflightVisualGridSymbols(loader);
         installIndicatorActivityHook(loader);
+        if (dockGeometry.enabled()) {
+            try {
+                new DockBackdropHook(this, dockGeometry).install(loader);
+            } catch (ReflectiveOperationException | RuntimeException error) {
+                log(Log.WARN, TAG, "Dock backdrop hook unavailable: " + error);
+            }
+        }
+
 
         try {
             Class<?> idp = Class.forName(

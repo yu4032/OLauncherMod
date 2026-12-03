@@ -8,6 +8,7 @@ internal object RootBridge {
     const val DIR = "/storage/emulated/0/Android/data/com.android.launcher/files"
     const val GRID = "$DIR/launcher_grid"
     const val MARGINS = "$DIR/launcher_workspace_margins"
+    const val DOCK_GEOMETRY = "$DIR/${DockGeometry.FILE_NAME}"
     private const val INDICATOR = "$DIR/${IndicatorActivityConfig.FILE_NAME}"
 
     data class Result(val ok: Boolean, val text: String)
@@ -73,6 +74,19 @@ internal object RootBridge {
                     "&& rm -f '$DIR/launcher_margin_status' '$DIR/launcher_viewport_status' " +
                     "&& am force-stop com.android.launcher").ok
         }
+
+    suspend fun saveDockGeometry(config: DockGeometry): Boolean = withContext(Dispatchers.IO) {
+        val content = config.serialize()
+        execute("""
+            mkdir -p '$DIR' &&
+            temp=${'$'}(mktemp '$DIR/.dock_geometry.XXXXXX') &&
+            trap 'rm -f "${'$'}temp"' EXIT &&
+            printf '%s\n' '$content' > "${'$'}temp" &&
+            chmod 644 "${'$'}temp" &&
+            mv -f "${'$'}temp" '$DOCK_GEOMETRY' &&
+            am force-stop com.android.launcher
+        """.trimIndent()).ok
+    }
 
     suspend fun status(): String = withContext(Dispatchers.IO) {
         val grid = read("$DIR/launcher_grid_status")

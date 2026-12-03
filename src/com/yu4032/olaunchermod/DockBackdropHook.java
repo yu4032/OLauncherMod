@@ -1,0 +1,125 @@
+package com.yu4032.olaunchermod;
+
+import android.content.res.Configuration;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.Rect;
+import android.graphics.drawable.Drawable;
+import android.util.Log;
+import android.view.View;
+
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.util.HashSet;
+import java.util.Set;
+
+import io.github.libxposed.api.XposedModule;
+
+/** Replace only the backdrop draw inside OplusHotseat, not icon drawing or taskbar. */
+final class DockBackdropHook {
+    private static final String TAG = "OLauncherMod";
+    private final XposedModule module;
+    private final DockGeometry geometry;
+    private final Set<Class<?>> seen = new HashSet<>();
+    private final ThreadLocal<Frame> active = new ThreadLocal<>();
+    private final ThreadLocal<Brush> brushes = ThreadLocal.withInitial(Brush::new);
+
+    DockBackdropHook(XposedModule module, DockGeometry geometry) {
+        this.module = module;
+        this.geometry = geometry;
+    }
+
+    void install(ClassLoader loader) throws ReflectiveOperationException {
+        Class<?> hotseat = Class.forName("com.android.launcher3.OplusHotseat", false, loader);
+        Method onDraw = HookSymbols.method(hotseat, "onDraw", void.class, false, false, Canvas.class);
+        Field backdrop = hotseat.getDeclaredField("mDockerBackgroundDrawable");
+        if (!Drawable.class.isAssignableFrom(backdrop.getType())) {
+            throw new NoSuchFieldException("Dock backdrop is not a Drawable");
+        }
+        backdrop.setAccessible(true);
+        Field icons = hotseat.getSuperclass().getField("mShortcutsAndWidgets");
+        module.hook(onDraw).intercept(chain -> {
+            View host = (View) chain.getThisObject();
+            Drawable drawable;
+            View content;
+            try {
+                drawable = (Drawable) backdrop.get(host);
+                content = (View) icons.get(host);
+            } catch (IllegalAccessException | ClassCastException error) {
+                return chain.proceed();
+            }
+            if (drawable == null || content == null) return chain.proceed();
+            ensureDrawHook(drawable.getClass());
+            Frame previous = active.get();
+            active.set(new Frame(host, content, drawable));
+            try {
+                return chain.proceed();
+            } finally {
+                if (previous == null) active.remove(); else active.set(previous);
+            }
+        });
+        module.log(Log.INFO, TAG, "Home Dock superellipse backdrop hook registered");
+    }
+
+    private synchronized void ensureDrawHook(Class<?> type) {
+        if (!seen.add(type)) return;
+        try {
+            Method draw = type.getMethod("draw", Canvas.class);
+            if (draw.getDeclaringClass() == Drawable.class) return;
+            // On inherited draw() register its implementation only once too.
+            if (draw.getDeclaringClass() != type && !seen.add(draw.getDeclaringClass())) return;
+            module.hook(draw).intercept(chain -> {
+                Frame frame = active.get();
+                if (frame == null || chain.getThisObject() != frame.drawable()
+                        || !(chain.getArg(0) instanceof Canvas canvas)) return chain.proceed();
+                if (!paintBackdrop(frame, canvas)) return chain.proceed();
+                return null;
+            });
+            module.log(Log.INFO, TAG, "Home Dock backdrop drawable: " + draw.getDeclaringClass().getName());
+        } catch (ReflectiveOperationException | RuntimeException error) {
+            module.log(Log.WARN, TAG, "Dock backdrop left native: " + error);
+        }
+    }
+
+    private boolean paintBackdrop(Frame f, Canvas canvas) {
+        Rect nativeBounds = f.drawable().getBounds();
+        View host = f.host(), content = f.content();
+        if (nativeBounds.isEmpty() || host.getWidth() <= 0 || host.getHeight() <= 0) return false;
+        Configuration config = host.getResources().getConfiguration();
+        boolean portrait = config.orientation == Configuration.ORIENTATION_PORTRAIT;
+        float density = host.getResources().getDisplayMetrics().density;
+        DockGeometry.Span x = DockGeometry.fit(nativeBounds.left, nativeBounds.right,
+                geometry.width(portrait), density, -content.getLeft(), host.getWidth() - content.getLeft());
+        DockGeometry.Span y = DockGeometry.fit(nativeBounds.top, nativeBounds.bottom,
+                geometry.height(portrait), density, -content.getTop(), host.getHeight() - content.getTop());
+        Brush brush = brushes.get();
+        brush.path(x, y);
+        boolean dark = (config.uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+        brush.paint.setColor(dark ? 0xff292b31 : 0xfff7f7fa);
+        brush.paint.setAlpha(Math.round(f.drawable().getAlpha() * (dark ? 0.80f : 0.72f)));
+        canvas.drawPath(brush.path, brush.paint);
+        return true;
+    }
+
+    private record Frame(View host, View content, Drawable drawable) {}
+    private static final class Brush implements DockGeometry.PointSink {
+        final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        final Path path = new Path();
+        DockGeometry.Span lastX, lastY;
+        boolean first;
+        void path(DockGeometry.Span x, DockGeometry.Span y) {
+            if (x.equals(lastX) && y.equals(lastY)) return;
+            lastX = x;
+            lastY = y;
+            first = true;
+            path.rewind();
+            DockGeometry.contour(x.start(), y.start(), x.end(), y.end(), this);
+            path.close();
+        }
+        @Override public void point(float x, float y) {
+            if (first) { path.moveTo(x, y); first = false; }
+            else path.lineTo(x, y);
+        }
+    }
+}

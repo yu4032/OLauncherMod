@@ -275,7 +275,7 @@ private fun MarginPage(onBack: () -> Unit) {
             }
         }
     }
-    PageFrame("工作区位置", "COUI 风格 Compose 设置 · 横竖屏独立布局") {
+    PageFrame("工作区与 Dock", "COUI 风格 Compose 设置 · 横竖屏独立布局") {
         TextButton(onClick = onBack) { Text("返回网格设置") }
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp),
             modifier = Modifier.fillMaxWidth()) {
@@ -292,6 +292,7 @@ private fun MarginPage(onBack: () -> Unit) {
                 label = { Text("竖屏布局") }
             )
         }
+        DockGeometrySettings(portrait)
         SettingsSurface("工作区边距", "单位 dp · -600～600。0 为系统原始距离；上下值按当前屏幕剩余空间适配。") {
             for (axis in 0..2) {
                 val value = draft.get(portrait, axis)
@@ -401,4 +402,70 @@ private fun MarginPage(onBack: () -> Unit) {
             }
         )
     }
+}
+
+@Composable
+private fun DockGeometrySettings(portrait: Boolean) {
+    var saved by remember { mutableStateOf<DockGeometry?>(null) }
+    var draft by remember { mutableStateOf(DockGeometry.DEFAULT) }
+    var saving by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf("正在读取 Dock 设置…") }
+    val scope = rememberCoroutineScope()
+    LaunchedEffect(Unit) {
+        val raw = RootBridge.readChecked(RootBridge.DOCK_GEOMETRY)
+        if (raw == null) {
+            status = "无法读取配置，请检查 Root 授权。"
+        } else {
+            val parsed = runCatching { DockGeometry.parse(raw) }.getOrNull()
+            if (parsed != null) {
+                saved = parsed
+                draft = parsed
+            }
+            status = if (parsed == null) "配置格式无效，未覆盖。" else ""
+        }
+    }
+    val editable = saved != null && !saving
+    val limit = DockGeometry.LIMIT
+    SettingsSurface("Dock 外观", "iOS 风格超椭圆 · 仅调整桌面底板，横竖屏独立。") {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("使用超椭圆底板", modifier = Modifier.weight(1f))
+            Switch(checked = draft.enabled(), enabled = editable,
+                onCheckedChange = { draft = draft.withEnabled(it) })
+        }
+        val width = draft.width(portrait)
+        val height = draft.height(portrait)
+        DockDimension("宽度偏移", width, limit, editable && draft.enabled()) {
+            draft = draft.withSize(portrait, it, height)
+        }
+        DockDimension("高度偏移", height, limit, editable && draft.enabled()) {
+            draft = draft.withSize(portrait, width, it)
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(enabled = editable && (width != 0 || height != 0),
+                onClick = { draft = draft.withSize(portrait, 0, 0) }) { Text("重置当前方向") }
+            Button(enabled = editable && saved != draft, onClick = {
+                val snapshot = draft
+                saving = true
+                scope.launch {
+                    val ok = RootBridge.saveDockGeometry(snapshot)
+                    if (ok) saved = snapshot
+                    status = if (ok) "已保存，桌面重新启动后生效。" else "保存或重启桌面失败。"
+                    saving = false
+                }
+            }) { Text(if (saving) "正在保存…" else "应用 Dock") }
+        }
+        if (status.isNotEmpty()) Text(status, style = MaterialTheme.typography.bodySmall)
+    }
+}
+
+@Composable
+private fun DockDimension(label: String, value: Int, limit: Int, enabled: Boolean,
+    onChange: (Int) -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text("$label：$value dp", modifier = Modifier.weight(1f))
+        TextButton(enabled = enabled && value > -limit, onClick = { onChange(value - 1) }) { Text("−") }
+        TextButton(enabled = enabled && value < limit, onClick = { onChange(value + 1) }) { Text("+") }
+    }
+    Slider(value = value.toFloat(), onValueChange = { onChange(it.roundToInt()) },
+        valueRange = -limit.toFloat()..limit.toFloat(), enabled = enabled)
 }
