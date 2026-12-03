@@ -107,7 +107,8 @@ class MainActivity : ComponentActivity() {
             ColorOsTheme {
                 GridPage(
                     onOpenMargins = { startActivity(Intent(this, MarginSettingsActivity::class.java)) },
-                    onOpenIconFix = { startActivity(Intent(this, IconSettingsActivity::class.java)) }
+                    onOpenIconFix = { startActivity(Intent(this, IconSettingsActivity::class.java)) },
+                    onOpenGestureBar = { startActivity(Intent(this, GestureBarSettingsActivity::class.java)) }
                 )
             }
         }
@@ -115,7 +116,11 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun GridPage(onOpenMargins: () -> Unit, onOpenIconFix: () -> Unit) {
+private fun GridPage(
+    onOpenMargins: () -> Unit,
+    onOpenIconFix: () -> Unit,
+    onOpenGestureBar: () -> Unit
+) {
     var columns by rememberSaveable { mutableStateOf("8") }
     var rows by rememberSaveable { mutableStateOf("4") }
     var keepEmpty by rememberSaveable { mutableStateOf(true) }
@@ -201,6 +206,13 @@ private fun GridPage(onOpenMargins: () -> Unit, onOpenIconFix: () -> Unit) {
                 modifier = Modifier.fillMaxWidth(),
                 onClick = onOpenIconFix
             ) { Text("进入图标替换设置") }
+        }
+
+        SettingsSurface("手势条自定义", "自定义桌面与系统界面底部手势条透明度、长度、粗细与位置，支持桌面设为 0% 隐藏。") {
+            FilledTonalButton(
+                modifier = Modifier.fillMaxWidth(),
+                onClick = onOpenGestureBar
+            ) { Text("进入手势条设置") }
         }
 
         SettingsSurface("运行状态", "模型加载边界与工作区测量报告。") {

@@ -92,6 +92,18 @@ private fun IconReplacementPage(onBack: () -> Unit) {
     var pendingTargetPkg by rememberSaveable { mutableStateOf<String?>(null) }
     var showSourceDialog by remember { mutableStateOf(false) }
     var pickingBorrowSource by remember { mutableStateOf(false) }
+    var ruleQuery by rememberSaveable { mutableStateOf("") }
+
+    val filteredRows = remember(rows, ruleQuery) {
+        val q = ruleQuery.trim().lowercase()
+        if (q.isEmpty()) rows
+        else rows.filter {
+            it.targetLabel.lowercase().contains(q)
+                || it.targetPkg.lowercase().contains(q)
+                || it.desc.lowercase().contains(q)
+                || it.spec.lowercase().contains(q)
+        }
+    }
 
     suspend fun reloadConfig() {
         val loadedCfg = RootBridge.readIconFix()
@@ -184,39 +196,68 @@ private fun IconReplacementPage(onBack: () -> Unit) {
                 Text("还没有替换任何应用图标", style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
             } else {
-                rows.forEachIndexed { idx, row ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        DrawableIcon(row.preview, modifier = Modifier.size(40.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(row.targetLabel, fontWeight = FontWeight.Medium,
-                                maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text("${row.targetPkg} ← ${row.desc}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        }
-                        TextButton(
-                            enabled = !busy,
-                            onClick = {
-                                busy = true
-                                scope.launch {
-                                    val next = config.withoutPackage(row.targetPkg)
-                                    if (!row.spec.startsWith("pkg:")) {
-                                        RootBridge.removeIconImage(row.spec.substringAfterLast('/'))
-                                    }
-                                    val ok = RootBridge.saveIconFix(next, restartLauncher = true)
-                                    if (ok) reloadConfig()
-                                    busy = false
-                                    status = if (ok) "已移除 ${row.targetLabel}" else "删除失败，请检查 Root 授权。"
-                                }
+                OutlinedTextField(
+                    value = ruleQuery,
+                    onValueChange = { ruleQuery = it },
+                    label = { Text("搜索应用名、包名或图标来源") },
+                    singleLine = true,
+                    trailingIcon = if (ruleQuery.isNotEmpty()) {
+                        {
+                            TextButton(onClick = { ruleQuery = "" }) {
+                                Text("清除")
                             }
-                        ) { Text("删除") }
+                        }
+                    } else null,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (ruleQuery.isNotBlank()) {
+                    Text(
+                        "匹配 ${filteredRows.size} / ${rows.size} 项",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                if (filteredRows.isEmpty()) {
+                    Text(
+                        "没有匹配的替换规则",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    filteredRows.forEachIndexed { idx, row ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            DrawableIcon(row.preview, modifier = Modifier.size(40.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(row.targetLabel, fontWeight = FontWeight.Medium,
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text("${row.targetPkg} ← ${row.desc}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            }
+                            TextButton(
+                                enabled = !busy,
+                                onClick = {
+                                    busy = true
+                                    scope.launch {
+                                        val next = config.withoutPackage(row.targetPkg)
+                                        if (!row.spec.startsWith("pkg:")) {
+                                            RootBridge.removeIconImage(row.spec.substringAfterLast('/'))
+                                        }
+                                        val ok = RootBridge.saveIconFix(next, restartLauncher = true)
+                                        if (ok) reloadConfig()
+                                        busy = false
+                                        status = if (ok) "已移除 ${row.targetLabel}" else "删除失败，请检查 Root 授权。"
+                                    }
+                                }
+                            ) { Text("删除") }
+                        }
+                        if (idx < filteredRows.lastIndex) HorizontalDivider()
                     }
-                    if (idx < rows.lastIndex) HorizontalDivider()
                 }
             }
         }
@@ -344,6 +385,13 @@ private fun AppPickerDialog(
                     onValueChange = { query = it },
                     label = { Text("搜索应用名或包名") },
                     singleLine = true,
+                    trailingIcon = if (query.isNotEmpty()) {
+                        {
+                            TextButton(onClick = { query = "" }) {
+                                Text("清除")
+                            }
+                        }
+                    } else null,
                     modifier = Modifier.fillMaxWidth()
                 )
                 when {

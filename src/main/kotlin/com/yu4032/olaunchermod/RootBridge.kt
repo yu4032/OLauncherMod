@@ -310,6 +310,41 @@ internal object RootBridge {
         return okMargins && okDock
     }
 
+    suspend fun readGestureBar(): GestureBarConfig? {
+        val raw = readConfigChecked(GestureBarConfig.FILE_NAME) ?: return null
+        return runCatching { GestureBarConfig.parse(raw) }.getOrDefault(GestureBarConfig.DEFAULT)
+    }
+
+    suspend fun saveGestureBar(config: GestureBarConfig): Boolean = withContext(Dispatchers.IO) {
+        val content = config.serialize()
+        require(content.matches(Regex("[-0-9 ]+")))
+        val fileName = GestureBarConfig.FILE_NAME
+        val okLauncher = writeConfig(fileName, content, restartLauncher = false)
+        // Mirror to SystemUI DE storage so SystemUI reads it directly without restarting SystemUI.
+        execute("""
+            base='/data/user_de/0/com.android.systemui'
+            dir="${'$'}base/files"
+            target="${'$'}dir/$fileName"
+            if [ -d "${'$'}base" ]; then
+                mkdir -p "${'$'}dir" || exit 1
+                tmp=${'$'}(mktemp "${'$'}dir/.$fileName.XXXXXX") || exit 1
+                printf '%s\n' '$content' > "${'$'}tmp" || { rm -f "${'$'}tmp"; exit 1; }
+                chmod 755 "${'$'}dir" 2>/dev/null || true
+                chmod 644 "${'$'}tmp" || { rm -f "${'$'}tmp"; exit 1; }
+                owner=${'$'}(stat -c '%u:%g' "${'$'}base" 2>/dev/null || true)
+                ctx=${'$'}(stat -c '%C' "${'$'}base" 2>/dev/null || true)
+                if [ -n "${'$'}owner" ]; then chown "${'$'}owner" "${'$'}dir" "${'$'}tmp" 2>/dev/null || true; fi
+                if [ -n "${'$'}ctx" ] && [ "${'$'}ctx" != "?" ]; then
+                    chcon "${'$'}ctx" "${'$'}dir" "${'$'}tmp" 2>/dev/null || restorecon "${'$'}dir" "${'$'}tmp" 2>/dev/null || true
+                else
+                    restorecon "${'$'}dir" "${'$'}tmp" 2>/dev/null || true
+                fi
+                mv -f "${'$'}tmp" "${'$'}target" || { rm -f "${'$'}tmp"; exit 1; }
+            fi
+        """.trimIndent())
+        okLauncher
+    }
+
     suspend fun status(): String = withContext(Dispatchers.IO) {
         val grid = read("$DIR/launcher_grid_status")
         val loader = read("$DIR/launcher_loader_status")

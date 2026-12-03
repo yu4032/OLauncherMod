@@ -981,9 +981,17 @@ public final class LauncherModule extends XposedModule {
 
     @Override
     public void onPackageLoaded(XposedModuleInterface.PackageLoadedParam param) {
-        if (!"com.android.launcher".equals(param.getPackageName())) return;
+        String pkg = param.getPackageName();
         ClassLoader loader = param.getDefaultClassLoader();
         ApplicationInfo appInfo = param.getApplicationInfo();
+        if ("com.android.systemui".equals(pkg)) {
+            ModuleConfigStore sysUiStore = ModuleConfigStore.forApplicationInfo(
+                    appInfo != null ? appInfo.deviceProtectedDataDir : null,
+                    appInfo != null ? appInfo.dataDir : null);
+            GestureBarHooks.installSystemUi(this, loader, sysUiStore);
+            return;
+        }
+        if (!"com.android.launcher".equals(pkg)) return;
         configStore = ModuleConfigStore.forApplicationInfo(
                 appInfo != null ? appInfo.deviceProtectedDataDir : null,
                 appInfo != null ? appInfo.dataDir : null);
@@ -993,6 +1001,8 @@ public final class LauncherModule extends XposedModule {
         if (requestedColumns > 0) preflightVisualGridSymbols(loader);
         installIndicatorActivityHook(loader);
         IconReplacementHooks.install(this, loader, configStore);
+        ChangeIconSearchHook.install(this, loader);
+        GestureBarHooks.installLauncher(this, loader, configStore);
 
         try {
             Class<?> idp = Class.forName(

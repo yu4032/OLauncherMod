@@ -21,6 +21,11 @@
             android:label="图标替换" />
 
         <activity
+            android:name=".GestureBarSettingsActivity"
+            android:exported="false"
+            android:label="手势条自定义" />
+
+        <activity
             android:name=".MainActivity"
             android:exported="true"
             android:label="OLauncherMod">
