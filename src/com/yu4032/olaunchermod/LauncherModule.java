@@ -5,6 +5,7 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
@@ -18,9 +19,7 @@ import android.view.WindowInsets;
 import android.view.ViewTreeObserver;
 import android.widget.TextView;
 
-import java.io.BufferedReader;
 import java.io.File;
-import java.io.FileReader;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 import java.util.Objects;
@@ -34,32 +33,23 @@ import io.github.libxposed.api.XposedModuleInterface;
  */
 public final class LauncherModule extends XposedModule {
     private static final String TAG = "OLauncherMod";
-    private static final String CONFIG_FILE =
-            "/storage/emulated/0/Android/data/com.android.launcher/files/launcher_grid";
     private static final String OPLUS_PREFS = "com.android.launcher_unique_shared_prefs";
-    private static final String MARGINS_FILE =
-            "/storage/emulated/0/Android/data/com.android.launcher/files/launcher_workspace_margins";
-    private static final File INDICATOR_FILE =
-            new File(new File(CONFIG_FILE).getParentFile(), IndicatorActivityConfig.FILE_NAME);
 
-    private static final File DOCK_GEOMETRY_FILE =
-            new File(new File(CONFIG_FILE).getParentFile(), DockGeometry.FILE_NAME);
-    private static final File DOCK_POSITION_FILE =
-            new File(new File(CONFIG_FILE).getParentFile(), "launcher_dock_offset");
-    private DockOffsetConfig dockOffset = DockOffsetConfig.DEFAULT;
-    private String lastDockReport = "";
-    private DockGeometry dockGeometry = DockGeometry.DEFAULT;
-
+    private volatile ModuleConfigStore configStore = ModuleConfigStore.defaults();
     private volatile int requestedColumns;
     private volatile int requestedRows;
     private volatile boolean keepEmptySlots = true;
     private volatile WorkspaceMarginConfig workspaceMargins = WorkspaceMarginConfig.DEFAULT;
+    private volatile DockOffsetConfig dockOffset = DockOffsetConfig.DEFAULT;
     private volatile IndicatorActivityConfig indicatorActivity = IndicatorActivityConfig.DEFAULT;
     private volatile String lastMarginReport = "";
+    private volatile String lastDockReport = "";
     private volatile String lastViewportReport = "";
     // A layout change requires a fresh Launcher process, never a mid-drag
     // configuration swap between live views, loader and database.
-    private boolean configInitialized;
+    // Latch only after a valid config is loaded or all storage tiers are mounted.
+    private volatile boolean configInitialized;
+    private boolean pendingStorageLogged;
     private volatile String lastRotationGridLog = "";
     private volatile String lastGridReport = "";
     private volatile String lastLoaderBoundsReport = "";
@@ -67,61 +57,108 @@ public final class LauncherModule extends XposedModule {
     private final ThreadLocal<Boolean> checkingStoredWorkspaceCells = new ThreadLocal<>();
     private final ThreadLocal<Boolean> migrationResetPending = new ThreadLocal<>();
 
-    private synchronized void refresh() {
-        if (configInitialized) return;
-        configInitialized = true;
-        try (BufferedReader reader = new BufferedReader(new FileReader(DOCK_POSITION_FILE))) {
-            dockOffset = DockOffsetConfig.parse(reader.readLine());
-        } catch (java.io.FileNotFoundException ignored) {
-            // No Dock position override.
-        } catch (Exception error) {
-            log(Log.WARN, TAG, "invalid Dock position; leaving native position: " + error);
-        }
-        try (BufferedReader reader = new BufferedReader(new FileReader(DOCK_GEOMETRY_FILE))) {
-            dockGeometry = DockGeometry.parse(reader.readLine());
-        } catch (java.io.FileNotFoundException ignored) {
-            // Default Dock appearance.
-        } catch (Exception error) {
-            dockGeometry = DockGeometry.DEFAULT.withEnabled(false);
-            log(Log.WARN, TAG, "invalid Dock geometry; leaving native appearance: " + error);
-        }
+    private volatile DockGeometry dockGeometry;
 
-        try (BufferedReader reader = new BufferedReader(new FileReader(INDICATOR_FILE))) {
-            indicatorActivity = IndicatorActivityConfig.parse(reader.readLine());
-        } catch (java.io.FileNotFoundException ignored) {
-            // Use the stock indicator when the user has not configured a target.
-        } catch (java.io.IOException error) {
-            log(Log.WARN, TAG, "indicator activity configuration read failed: " + error);
-        }
-        // Independent of launcher_grid: users may adjust native margins
-        // without enabling a custom grid.
-        try (BufferedReader margins = new BufferedReader(new FileReader(MARGINS_FILE))) {
-            String line = margins.readLine();
-            if (line != null) workspaceMargins = WorkspaceMarginConfig.parse(line);
-        } catch (java.io.FileNotFoundException ignored) {
-            workspaceMargins = WorkspaceMarginConfig.DEFAULT;
-        } catch (Exception error) {
-            log(Log.ERROR, TAG, "invalid workspace margins, retaining native geometry: "
-                    + error);
-            workspaceMargins = WorkspaceMarginConfig.DEFAULT;
-        }
-        try (BufferedReader reader = new BufferedReader(new FileReader(CONFIG_FILE))) {
-            String line = reader.readLine();
-            if (line == null) return;
-            String[] parts = line.trim().split("\\s+");
-            if (parts.length < 2 || parts.length > 3) return;
-            int columns = Integer.parseInt(parts[0]);
-            int rows = Integer.parseInt(parts[1]);
-            // This Launcher build parses DeviceGridState axes as single digits.
-            if (columns >= 4 && columns <= 8 && rows >= 3 && rows <= 8) {
-                requestedColumns = columns;
-                requestedRows = rows;
-                keepEmptySlots = parts.length < 3 || !"0".equals(parts[2]);
+    private DockGeometry dockGeometry() {
+        DockGeometry current = dockGeometry;
+        if (current != null) return current;
+        synchronized (this) {
+            if (dockGeometry != null) return dockGeometry;
+            ModuleConfigStore.ReadResult result = configStore.readFirstLine(DockGeometry.FILE_NAME);
+            if (result.line() == null && (!result.storageReady() || result.error() != null)) {
+                return DockGeometry.NATIVE;
             }
-        } catch (Exception e) {
-            // Missing configuration keeps the Launcher on its stock grid.
-            if (requestedColumns != 0) {
-                log(Log.WARN, TAG, "configuration read failed: " + e);
+            try {
+                dockGeometry = DockGeometry.parse(result.line());
+            } catch (IllegalArgumentException error) {
+                dockGeometry = DockGeometry.NATIVE;
+                log(Log.WARN, TAG, "invalid Dock geometry; leaving native appearance: " + error);
+            }
+            return dockGeometry;
+        }
+    }
+
+    private void refresh() {
+        if (configInitialized) return;
+        synchronized (this) {
+            if (configInitialized) return;
+            ModuleConfigStore store = configStore;
+
+            ModuleConfigStore.ReadResult indicatorResult =
+                    store.readFirstLine(ModuleConfigStore.INDICATOR_FILE);
+            if (indicatorResult.line() != null) {
+                indicatorActivity = IndicatorActivityConfig.parse(indicatorResult.line());
+            } else if (indicatorResult.error() != null) {
+                log(Log.WARN, TAG, "indicator activity configuration read failed: "
+                        + indicatorResult.error());
+            }
+
+            // Independent of launcher_grid: users may adjust native margins
+            // without enabling a custom grid.
+            ModuleConfigStore.ReadResult marginsResult =
+                    store.readFirstLine(ModuleConfigStore.MARGINS_FILE);
+            if (marginsResult.line() != null) {
+                try {
+                    workspaceMargins = WorkspaceMarginConfig.parse(marginsResult.line());
+                } catch (Exception error) {
+                    log(Log.ERROR, TAG, "invalid workspace margins, retaining native geometry: "
+                            + error);
+                    workspaceMargins = WorkspaceMarginConfig.DEFAULT;
+                }
+            } else if (marginsResult.error() != null) {
+                log(Log.WARN, TAG, "workspace margins read failed: " + marginsResult.error());
+            }
+
+            ModuleConfigStore.ReadResult dockResult =
+                    store.readFirstLine(ModuleConfigStore.DOCK_FILE);
+            if (dockResult.line() != null) {
+                try {
+                    dockOffset = DockOffsetConfig.parse(dockResult.line());
+                } catch (Exception error) {
+                    log(Log.ERROR, TAG, "invalid dock offset, retaining native geometry: "
+                            + error);
+                    dockOffset = DockOffsetConfig.DEFAULT;
+                }
+            } else if (dockResult.error() != null) {
+                log(Log.WARN, TAG, "dock offset read failed: " + dockResult.error());
+            }
+
+            ModuleConfigStore.ReadResult gridResult =
+                    store.readFirstLine(ModuleConfigStore.GRID_FILE);
+            boolean gridLoaded = false;
+            if (gridResult.line() != null) {
+                try {
+                    String[] parts = gridResult.line().trim().split("\\s+");
+                    if (parts.length >= 2 && parts.length <= 3) {
+                        int columns = Integer.parseInt(parts[0]);
+                        int rows = Integer.parseInt(parts[1]);
+                        // This Launcher build parses DeviceGridState axes as single digits.
+                        if (columns >= 4 && columns <= 8 && rows >= 3 && rows <= 8) {
+                            requestedColumns = columns;
+                            requestedRows = rows;
+                            keepEmptySlots = parts.length < 3 || !"0".equals(parts[2]);
+                            gridLoaded = true;
+                            log(Log.INFO, TAG, "loaded grid " + columns + "x" + rows
+                                    + " (keepEmpty=" + keepEmptySlots + ") from "
+                                    + gridResult.sourceFile());
+                        }
+                    }
+                } catch (Exception error) {
+                    log(Log.WARN, TAG, "grid configuration parse failed: " + error);
+                }
+            } else if (gridResult.error() != null) {
+                log(Log.WARN, TAG, "grid configuration read failed: " + gridResult.error());
+            }
+
+            if (gridLoaded || (gridResult.storageReady()
+                    && marginsResult.storageReady()
+                    && dockResult.storageReady()
+                    && indicatorResult.storageReady())) {
+                configInitialized = true;
+            } else if (!pendingStorageLogged) {
+                pendingStorageLogged = true;
+                log(Log.WARN, TAG, "configuration storage not yet ready at boot; "
+                        + "will retry loading custom grid on next hook");
             }
         }
     }
@@ -385,10 +422,15 @@ public final class LauncherModule extends XposedModule {
 
     private static final class PortraitViewport {
         final java.util.WeakHashMap<ViewGroup, PortraitGrid> itemGrids = new java.util.WeakHashMap<>();
-        int height;
-        int width;
-        int layerHeight;
+        final WorkspaceViewportPolicy.InitialFit initialFit = new WorkspaceViewportPolicy.InitialFit();
+        final int width;
+        final int layerHeight;
         boolean pending;
+
+        PortraitViewport(View layer) {
+            width = layer.getWidth();
+            layerHeight = layer.getHeight();
+        }
     }
 
     private void installPortraitViewportHook(ClassLoader loader) {
@@ -426,6 +468,8 @@ public final class LauncherModule extends XposedModule {
                     View.class, false, false);
             Method getRows = HookSymbols.method(cellLayout, "getCountY", int.class, false, false);
             Method getColumns = HookSymbols.method(cellLayout, "getCountX", int.class, false, false);
+            Method getCellWidth = HookSymbols.method(cellLayout, "getCellWidth",
+                    int.class, false, false);
             Method getCellHeight = HookSymbols.method(cellLayout, "getCellHeight",
                     int.class, false, false);
             Method getProfile = HookSymbols.method(activityContext, "getDeviceProfile",
@@ -450,6 +494,22 @@ public final class LauncherModule extends XposedModule {
 
             // Both hooks and the pre-draw callback run on the Launcher UI thread.
             java.util.WeakHashMap<View, PortraitViewport> viewports = new java.util.WeakHashMap<>();
+            java.util.WeakHashMap<ViewGroup, PortraitGrid> measuredItemGrids = new java.util.WeakHashMap<>();
+            final PortraitGrid[] activePortraitFolderGrid = new PortraitGrid[1];
+            hook(updateFolderMetrics).intercept(chain -> {
+                PortraitGrid fitted = activePortraitFolderGrid[0];
+                if (fitted != null && requestedColumns >= 6) {
+                    int rows = (Integer) chain.getArgs().get(2);
+                    int columns = (Integer) chain.getArgs().get(3);
+                    if (rows == fitted.rows && columns == fitted.columns) {
+                        Object[] args = chain.getArgs().toArray();
+                        args[0] = fitted.cellWidth;
+                        args[1] = fitted.cellHeight;
+                        return chain.proceed(args);
+                    }
+                }
+                return chain.proceed();
+            });
             hook(layerMeasure).intercept(chain -> {
                 View layer = (View) chain.getThisObject();
                 PortraitViewport viewport = viewports.get(layer);
@@ -458,22 +518,67 @@ public final class LauncherModule extends XposedModule {
                     int height = View.MeasureSpec.getSize((Integer) chain.getArgs().get(1));
                     if (viewport.width != width || viewport.layerHeight != height) {
                         viewports.remove(layer);
+                        activePortraitFolderGrid[0] = null;
                     }
                 }
                 return chain.proceed();
             });
             hook(onMeasure).intercept(chain -> {
+                refresh();
                 View page = (View) chain.getThisObject();
-                if (!(page.getParent() instanceof View)) return chain.proceed();
+                if (requestedColumns <= 0 || !isWorkspaceCell(page)
+                        || !(page.getParent() instanceof View)) return chain.proceed();
                 View workspace = (View) page.getParent();
                 if (!workspaceClass.isInstance(workspace)
                         || !(workspace.getParent() instanceof View)) return chain.proceed();
                 PortraitViewport viewport = viewports.get(workspace.getParent());
-                if (viewport == null || viewport.height <= 0 || !isWorkspaceCell(page)) {
-                    return chain.proceed();
+                WorkspaceViewportPolicy.Fit fit = viewport == null ? null : viewport.initialFit.current();
+                if (fit == null) {
+                    Object result = chain.proceed();
+                    try {
+                        int rows = (Integer) getRows.invoke(page);
+                        int columns = (Integer) getColumns.invoke(page);
+                        int cellWidth = (Integer) getCellWidth.invoke(page);
+                        int cellHeight = (Integer) getCellHeight.invoke(page);
+                        Point border = (Point) borderField.get(page);
+                        if (rows > 0 && columns > 0 && cellWidth > 0 && cellHeight > 0 && border != null) {
+                            ViewGroup items = (ViewGroup) getItems.invoke(page);
+                            PortraitGrid grid = new PortraitGrid(cellWidth, cellHeight, columns, rows,
+                                    border.x, border.y);
+                            if (items != null && items.getChildCount() > 0
+                                    && !grid.equals(measuredItemGrids.get(items))
+                                    && !dragging.getBoolean(page)
+                                    && !Boolean.TRUE.equals(placementDirty.invoke(page))) {
+                                setItemCellDimensions.invoke(items, cellWidth, cellHeight,
+                                        columns, rows, border);
+                                for (int i = 0; i < items.getChildCount(); i++) {
+                                    View item = items.getChildAt(i);
+                                    ViewGroup.LayoutParams params = item.getLayoutParams();
+                                    if (item.getVisibility() == View.GONE
+                                            || !itemParamsClass.isInstance(params)) {
+                                        continue;
+                                    }
+                                    boolean locked = lockedToGrid.getBoolean(params);
+                                    try {
+                                        lockedToGrid.setBoolean(params, true);
+                                        setupItemLayout.invoke(items, item);
+                                    } finally {
+                                        lockedToGrid.setBoolean(params, locked);
+                                    }
+                                }
+                                items.forceLayout();
+                                measuredItemGrids.put(items, grid);
+                                return chain.proceed();
+                            }
+                        }
+                    } catch (ReflectiveOperationException error) {
+                        log(Log.WARN, TAG, "landscape workspace item layout refresh failed: "
+                                + error + ", cause=" + error.getCause());
+                    }
+                    return result;
                 }
                 int widthSpec = (Integer) chain.getArgs().get(0);
-                int height = viewport.height;
+                int height = fit.height();
                 Point border = (Point) borderField.get(page);
                 int rows = (Integer) getRows.invoke(page);
                 int columns = (Integer) getColumns.invoke(page);
@@ -489,6 +594,8 @@ public final class LauncherModule extends XposedModule {
                 try {
                     // Native grid setters update SizeSpacingConfig before
                     // measuring large folders and cards. Use the fitted sizes.
+                    activePortraitFolderGrid[0] = new PortraitGrid(cellWidth, cellHeight,
+                            columns, rows, border.x, border.y);
                     Object profile = getProfile.invoke(activityField.get(page));
                     if (profile != null) {
                         updateFolderMetrics.invoke(profile, cellWidth, cellHeight, rows, columns, false);
@@ -503,7 +610,8 @@ public final class LauncherModule extends XposedModule {
                     setItemCellDimensions.invoke(items, cellWidth, cellHeight, columns, rows, border);
                     PortraitGrid grid = new PortraitGrid(cellWidth, cellHeight, columns, rows,
                             border.x, border.y);
-                    if (!grid.equals(viewport.itemGrids.get(items))
+                    if (items.getChildCount() > 0
+                            && !grid.equals(viewport.itemGrids.get(items))
                             && !dragging.getBoolean(page)
                             && !Boolean.TRUE.equals(placementDirty.invoke(page))) {
                         for (int i = 0; i < items.getChildCount(); i++) {
@@ -524,6 +632,7 @@ public final class LauncherModule extends XposedModule {
                         }
                         items.forceLayout();
                         viewport.itemGrids.put(items, grid);
+                        measuredItemGrids.put(items, grid);
                     }
                 } catch (ReflectiveOperationException error) {
                     log(Log.WARN, TAG, "workspace item layout refresh failed: " + error
@@ -542,6 +651,7 @@ public final class LauncherModule extends XposedModule {
 
             hook(onLayout).intercept(chain -> {
                 Object result = chain.proceed();
+                refresh();
                 if (requestedColumns < 6) return result;
                 ViewGroup layer = (ViewGroup) chain.getThisObject();
                 for (int i = 0; i < layer.getChildCount(); i++) {
@@ -550,10 +660,11 @@ public final class LauncherModule extends XposedModule {
                     ViewGroup workspace = (ViewGroup) child;
                     if (layer.getHeight() <= layer.getWidth()) {
                         viewports.remove(layer);
+                        activePortraitFolderGrid[0] = null;
                         break;
                     }
                     PortraitViewport viewport =
-                            viewports.computeIfAbsent(layer, key -> new PortraitViewport());
+                            viewports.computeIfAbsent(layer, PortraitViewport::new);
                     if (viewport.pending) break;
                     viewport.pending = true;
                     ViewTreeObserver observer = layer.getViewTreeObserver();
@@ -565,37 +676,36 @@ public final class LauncherModule extends XposedModule {
                             viewport.pending = false;
                             if (viewports.get(layer) != viewport) return true;
                             try {
-                                View dock = (View) getHotseat.invoke(workspace);
-                                if (dock == null || dock.getParent() != layer || dock.getHeight() <= 0
-                                        || dock.getTop() <= workspace.getTop()) return true;
                                 View indicator = (View) getIndicator.invoke(workspace);
                                 int indicatorHeight = indicator != null && indicator.getParent() == layer
                                         && indicator.getVisibility() != View.GONE ? indicator.getHeight() : 0;
-                                Rect insets = (Rect) insetsField.get(workspace);
-                                int statusBarBottom = 0;
-                                WindowInsets windowInsets = layer.getRootWindowInsets();
-                                if (windowInsets != null && android.os.Build.VERSION.SDK_INT >= 30) {
-                                    int[] location = new int[2];
-                                    layer.getLocationInWindow(location);
-                                    statusBarBottom = windowInsets.getInsetsIgnoringVisibility(
-                                            WindowInsets.Type.statusBars() | WindowInsets.Type.displayCutout())
-                                            .top - location[1];
+                                WorkspaceViewportPolicy.Fit fit = viewport.initialFit.current();
+                                boolean firstFit = fit == null;
+                                if (firstFit) {
+                                    View dock = (View) getHotseat.invoke(workspace);
+                                    if (dock == null || dock.getParent() != layer || dock.getHeight() <= 0
+                                            || dock.getTop() <= workspace.getTop()) return true;
+                                    Rect insets = (Rect) insetsField.get(workspace);
+                                    int statusBarBottom = 0;
+                                    WindowInsets windowInsets = layer.getRootWindowInsets();
+                                    if (windowInsets != null && android.os.Build.VERSION.SDK_INT >= 30) {
+                                        int[] location = new int[2];
+                                        layer.getLocationInWindow(location);
+                                        statusBarBottom = windowInsets.getInsetsIgnoringVisibility(
+                                                WindowInsets.Type.statusBars() | WindowInsets.Type.displayCutout())
+                                                .top - location[1];
+                                    }
+                                    int gap = Math.round(8 * layer.getResources().getDisplayMetrics().density);
+                                    viewport.initialFit.capture(WorkspaceViewportPolicy.fit(
+                                            workspace.getTop() + insets.top + workspace.getPaddingTop(),
+                                            workspace.getBottom() - insets.bottom - workspace.getPaddingBottom(),
+                                            statusBarBottom, dock.getTop(),
+                                            indicatorHeight > 0 ? indicator.getTop() : dock.getTop(),
+                                            indicatorHeight, gap));
+                                    fit = viewport.initialFit.current();
+                                    if (fit == null) return true;
                                 }
-                                int gap = Math.round(8 * layer.getResources().getDisplayMetrics().density);
-                                WorkspaceViewportPolicy.Fit fit = WorkspaceViewportPolicy.fit(
-                                        workspace.getTop() + insets.top + workspace.getPaddingTop(),
-                                        workspace.getBottom() - insets.bottom - workspace.getPaddingBottom(),
-                                        statusBarBottom, dock.getTop(),
-                                        indicatorHeight > 0 ? indicator.getTop() : dock.getTop(),
-                                        indicatorHeight, gap);
-                                int height = fit.gridBottom - fit.gridTop;
-                                if (height <= 0) return true;
-                                boolean changed = viewport.height != height
-                                        || viewport.width != layer.getWidth()
-                                        || viewport.layerHeight != layer.getHeight();
-                                viewport.height = height;
-                                viewport.width = layer.getWidth();
-                                viewport.layerHeight = layer.getHeight();
+                                int height = fit.height();
                                 if (indicatorHeight > 0) {
                                     indicator.offsetTopAndBottom(fit.indicatorTop - indicator.getTop());
                                 }
@@ -605,7 +715,7 @@ public final class LauncherModule extends XposedModule {
                                     View page = workspace.getChildAt(index);
                                     if (!isWorkspaceCell(page) || page.getVisibility() == View.GONE) continue;
                                     if (page.getMeasuredHeight() != height) {
-                                        if (changed) {
+                                        if (firstFit) {
                                             page.requestLayout();
                                             measureAgain = true;
                                         }
@@ -613,8 +723,8 @@ public final class LauncherModule extends XposedModule {
                                     }
                                     page.offsetTopAndBottom(top - page.getTop());
                                     if (index == 0) {
-                                        recordViewportState(workspace.getContext(), fit, statusBarBottom,
-                                                dock.getTop(), (Integer) getRows.invoke(page),
+                                        recordViewportState(workspace.getContext(), fit,
+                                                (Integer) getRows.invoke(page),
                                                 (Integer) getCellHeight.invoke(page));
                                     }
                                 }
@@ -681,15 +791,14 @@ public final class LauncherModule extends XposedModule {
     }
 
     private synchronized void recordViewportState(Context context,
-            WorkspaceViewportPolicy.Fit fit, int statusBarBottom, int dockTop,
-            int rows, int cellHeight) {
+            WorkspaceViewportPolicy.Fit fit, int rows, int cellHeight) {
         String value = "orientation=portrait\n"
-                + "status_bar_bottom_px=" + statusBarBottom + "\n"
-                + "dock_top_px=" + dockTop + "\n"
+                + "status_bar_bottom_px=" + fit.statusBarBottom + "\n"
+                + "dock_top_px=" + fit.dockTop + "\n"
                 + "indicator_top_px=" + fit.indicatorTop + "\n"
                 + "grid_top_px=" + fit.gridTop + "\n"
                 + "grid_bottom_px=" + fit.gridBottom + "\n"
-                + "remaining_grid_height_px=" + (fit.gridBottom - fit.gridTop) + "\n"
+                + "remaining_grid_height_px=" + fit.height() + "\n"
                 + "rows=" + rows + "\n"
                 + "actual_cell_height_px=" + cellHeight + "\n";
         if (value.equals(lastViewportReport)) return;
@@ -708,6 +817,29 @@ public final class LauncherModule extends XposedModule {
         log(Log.INFO, TAG, "workspace viewport: " + value.replace('\n', ' '));
     }
 
+    private synchronized void recordMarginState(Context context,
+            WorkspaceMarginConfig margins, int[] original, int[] actual,
+            boolean isPortrait) {
+        String value = "orientation=" + (isPortrait ? "portrait" : "landscape") + "\n"
+                + "configured_dp=" + margins.serialize() + "\n"
+                + "native_padding_px=" + java.util.Arrays.toString(original) + "\n"
+                + "actual_padding_px=" + java.util.Arrays.toString(actual) + "\n";
+        if (value.equals(lastMarginReport)) return;
+        lastMarginReport = value;
+        try {
+            File dir = context.getExternalFilesDir(null);
+            if (dir != null) {
+                try (java.io.FileOutputStream output = new java.io.FileOutputStream(
+                        new File(dir, "launcher_margin_status"))) {
+                    output.write(value.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                }
+            }
+        } catch (Throwable error) {
+            log(Log.WARN, TAG, "workspace margin status unavailable: " + error);
+        }
+        log(Log.INFO, TAG, "workspace padding " + value.replace('\n', ' '));
+    }
+
     private synchronized void recordDockState(Context context,
             DockOffsetConfig offset, int nativeBottom, int actualBottom,
             boolean isPortrait) {
@@ -716,14 +848,13 @@ public final class LauncherModule extends XposedModule {
                 + "native_bottom_px=" + nativeBottom + "\n"
                 + "actual_bottom_px=" + actualBottom + "\n";
         if (value.equals(lastDockReport)) return;
-
+        lastDockReport = value;
         try {
             File dir = context.getExternalFilesDir(null);
             if (dir != null) {
                 try (java.io.FileOutputStream output = new java.io.FileOutputStream(
                         new File(dir, "launcher_dock_status"))) {
                     output.write(value.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-                    lastDockReport = value;
                 }
             }
         } catch (Throwable error) {
@@ -804,30 +935,6 @@ public final class LauncherModule extends XposedModule {
         }
     }
 
-
-    private synchronized void recordMarginState(Context context,
-            WorkspaceMarginConfig margins, int[] original, int[] actual,
-            boolean isPortrait) {
-        String value = "orientation=" + (isPortrait ? "portrait" : "landscape") + "\n"
-                + "configured_dp=" + margins.serialize() + "\n"
-                + "native_padding_px=" + java.util.Arrays.toString(original) + "\n"
-                + "actual_padding_px=" + java.util.Arrays.toString(actual) + "\n";
-        if (value.equals(lastMarginReport)) return;
-        lastMarginReport = value;
-        try {
-            File dir = context.getExternalFilesDir(null);
-            if (dir != null) {
-                try (java.io.FileOutputStream output = new java.io.FileOutputStream(
-                        new File(dir, "launcher_margin_status"))) {
-                    output.write(value.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-                }
-            }
-        } catch (Throwable error) {
-            log(Log.WARN, TAG, "workspace margin status unavailable: " + error);
-        }
-        log(Log.INFO, TAG, "workspace padding " + value.replace('\n', ' '));
-    }
-
     private void syncWorkspaceOccupancy(Object cell, ClassLoader loader,
             String stage) {
         if (requestedColumns <= 0 || requestedRows <= 0
@@ -895,22 +1002,28 @@ public final class LauncherModule extends XposedModule {
 
     @Override
     public void onPackageLoaded(XposedModuleInterface.PackageLoadedParam param) {
-        if (!"com.android.launcher".equals(param.getPackageName())) return;
+        String pkg = param.getPackageName();
         ClassLoader loader = param.getDefaultClassLoader();
+        ApplicationInfo appInfo = param.getApplicationInfo();
+        if ("com.android.systemui".equals(pkg)) {
+            ModuleConfigStore sysUiStore = ModuleConfigStore.forApplicationInfo(
+                    appInfo != null ? appInfo.deviceProtectedDataDir : null,
+                    appInfo != null ? appInfo.dataDir : null);
+            GestureBarHooks.installSystemUi(this, loader, sysUiStore);
+            return;
+        }
+        if (!"com.android.launcher".equals(pkg)) return;
+        configStore = ModuleConfigStore.forApplicationInfo(
+                appInfo != null ? appInfo.deviceProtectedDataDir : null,
+                appInfo != null ? appInfo.dataDir : null);
         refresh();
         // Diagnostics only: each hook below resolves and fails independently.
         // The previous global early-return disabled a working workspace grid.
         if (requestedColumns > 0) preflightVisualGridSymbols(loader);
         installIndicatorActivityHook(loader);
-        if (!dockOffset.isDefault()) installDockOffsetHook(loader);
-        if (dockGeometry.enabled()) {
-            try {
-                new DockBackdropHook(this, dockGeometry).install(loader);
-            } catch (ReflectiveOperationException | RuntimeException error) {
-                log(Log.WARN, TAG, "Dock backdrop hook unavailable: " + error);
-            }
-        }
-
+        IconReplacementHooks.install(this, loader, configStore);
+        ChangeIconSearchHook.install(this, loader);
+        GestureBarHooks.installLauncher(this, loader, configStore);
 
         try {
             Class<?> idp = Class.forName(
@@ -1054,6 +1167,7 @@ public final class LauncherModule extends XposedModule {
             Method mark = HookSymbols.method(cursorClass, "markDeleted",
                     void.class, false, false, String.class);
             hook(mark).intercept(chain -> {
+                refresh();
                 String reason = (String) chain.getArgs().get(0);
                 if (requestedColumns <= 0 || requestedRows <= 0) {
                     return chain.proceed();
@@ -1112,6 +1226,7 @@ public final class LauncherModule extends XposedModule {
             Method placement = HookSymbols.method(cursor, "checkItemPlacement",
                     boolean.class, false, false, itemClass, screens);
             hook(placement).intercept(chain -> {
+                refresh();
                 Object item = chain.getArgs().get(0);
                 if (requestedColumns <= 0 || requestedRows <= 0 || item == null
                         || container.getInt(item) != -100) return chain.proceed();
@@ -1193,6 +1308,7 @@ public final class LauncherModule extends XposedModule {
             Method isCompact = HookSymbols.method(arrangement, "c",
                     boolean.class, true, true);
             hook(isCompact).intercept(chain -> {
+                refresh();
                 if (LayoutPersistencePolicy.forceFree(
                         requestedColumns, requestedRows, keepEmptySlots)) {
                     if (!freeModeQueryObserved) {
@@ -1217,6 +1333,7 @@ public final class LauncherModule extends XposedModule {
             Method setMode = HookSymbols.method(arrangement, "e",
                     void.class, true, true, boolean.class);
             hook(setMode).intercept(chain -> {
+                refresh();
                 if (LayoutPersistencePolicy.forceFree(
                         requestedColumns, requestedRows, keepEmptySlots)) {
                     return chain.proceed(new Object[]{Boolean.FALSE});
@@ -1235,6 +1352,7 @@ public final class LauncherModule extends XposedModule {
             Method initMode = HookSymbols.method(arrangement, "b",
                     void.class, true, true, Context.class);
             hook(initMode).intercept(chain -> {
+                refresh();
                 Context context = (Context) chain.getArgs().get(0);
                 if (requestedColumns > 0 && requestedRows > 0) {
                     SharedPreferences prefs = context.getSharedPreferences(
@@ -1275,6 +1393,7 @@ public final class LauncherModule extends XposedModule {
             Method commit = HookSymbols.method(cursor, "commitUpdate",
                     void.class, false, false);
             hook(commit).intercept(chain -> {
+                refresh();
                 if (LayoutPersistencePolicy.forceFree(
                         requestedColumns, requestedRows, keepEmptySlots)) {
                     try {
@@ -1319,6 +1438,7 @@ public final class LauncherModule extends XposedModule {
                     pairClass, false, false, pairClass);
             log(Log.INFO, TAG, "resolved model loader boundary symbol: " + effective);
             hook(effective).intercept(chain -> {
+                refresh();
                 Object nativeResult = chain.proceed();
                 if (requestedColumns <= 0 || requestedRows <= 0) {
                     return nativeResult;
@@ -1359,6 +1479,7 @@ public final class LauncherModule extends XposedModule {
                     void.class, false, false, Rect.class);
             hook(setInsets).intercept(chain -> {
                 Object result = chain.proceed();
+                refresh();
                 WorkspaceMarginConfig margins = workspaceMargins;
                 if (!margins.isDefault() && chain.getThisObject() instanceof View) {
                     try {
@@ -1393,6 +1514,18 @@ public final class LauncherModule extends XposedModule {
                     + " (17.5.5 Workspace.setInsets)");
         } catch (Throwable error) {
             log(Log.ERROR, TAG, "workspace padding customization hook failed: " + error);
+        }
+
+        // ColorOS 17.5.5 computes bottomMargin for both OplusHotseat
+        // (via DeviceProfile.mHotseatParam.j() -> e(b)) and in-app Taskbar
+        // (via TaskbarParams.e() -> mHotseatParam.e(true) -> mTaskbarParam.j/k).
+        // Hook mHotseatParam#e(boolean) and expand TaskbarUtils.getTaskbarWindowSpecHeight
+        // so Home Hotseat, in-app pull-out Taskbar, blur pill, and stash height stay in sync.
+        installDockOffsetHook(loader);
+        try {
+            new DockBackdropHook(this, this::dockGeometry).install(loader);
+        } catch (ReflectiveOperationException | RuntimeException error) {
+            log(Log.WARN, TAG, "Dock backdrop hook unavailable: " + error);
         }
 
         installPortraitViewportHook(loader);
@@ -1616,6 +1749,7 @@ public final class LauncherModule extends XposedModule {
             Method migrate = HookSymbols.method(migration, "migrateGridIfNeeded",
                     boolean.class, true, false, Context.class, profile);
             hook(migrate).intercept(chain -> {
+                refresh();
                 if (chain.getArgs().get(1) == null && requestedColumns > 0) {
                     try {
                         if (preserveExpansion((Context) chain.getArgs().get(0), loader)) {
@@ -1634,7 +1768,6 @@ public final class LauncherModule extends XposedModule {
     }
 
     private void installIndicatorActivityHook(ClassLoader loader) {
-        if (!indicatorActivity.enabled()) return;
         try {
             Class<?> entry = Class.forName("com.android.launcher3.search.IndicatorEntry", false, loader);
             Class<?> launcher = Class.forName("com.android.launcher.Launcher", false, loader);
@@ -1643,9 +1776,12 @@ public final class LauncherModule extends XposedModule {
             java.lang.reflect.Field launcherField = HookSymbols.field(
                     entry, "mLauncher", launcher, false, false);
             hook(start).intercept(chain -> {
+                refresh();
+                IndicatorActivityConfig config = indicatorActivity;
+                if (!config.enabled()) return chain.proceed();
                 Intent original = (Intent) chain.getArgs().get(0);
                 String target = original == null ? null
-                        : indicatorActivity.targetFor(original.getAction(), original.getPackage());
+                        : config.targetFor(original.getAction(), original.getPackage());
                 if (target == null) return chain.proceed();
                 ComponentName component = ComponentName.unflattenFromString(target);
                 if (component == null) return chain.proceed();

@@ -12,6 +12,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.HashSet;
 import java.util.Set;
+import java.util.function.Supplier;
 
 import io.github.libxposed.api.XposedModule;
 
@@ -19,14 +20,14 @@ import io.github.libxposed.api.XposedModule;
 final class DockBackdropHook {
     private static final String TAG = "OLauncherMod";
     private final XposedModule module;
-    private final DockGeometry geometry;
+    private final Supplier<DockGeometry> geometrySource;
     private final Set<Class<?>> seen = new HashSet<>();
     private final ThreadLocal<Frame> active = new ThreadLocal<>();
     private final ThreadLocal<Brush> brushes = ThreadLocal.withInitial(Brush::new);
 
-    DockBackdropHook(XposedModule module, DockGeometry geometry) {
+    DockBackdropHook(XposedModule module, Supplier<DockGeometry> geometrySource) {
         this.module = module;
-        this.geometry = geometry;
+        this.geometrySource = geometrySource;
     }
 
     void install(ClassLoader loader) throws ReflectiveOperationException {
@@ -39,6 +40,8 @@ final class DockBackdropHook {
         backdrop.setAccessible(true);
         Field icons = hotseat.getSuperclass().getField("mShortcutsAndWidgets");
         module.hook(onDraw).intercept(chain -> {
+            DockGeometry geometry = geometrySource.get();
+            if (!geometry.enabled()) return chain.proceed();
             View host = (View) chain.getThisObject();
             Drawable drawable;
             View content;
@@ -51,7 +54,7 @@ final class DockBackdropHook {
             if (drawable == null || content == null) return chain.proceed();
             ensureDrawHook(drawable.getClass());
             Frame previous = active.get();
-            active.set(new Frame(host, content, drawable));
+            active.set(new Frame(host, content, drawable, geometry));
             try {
                 return chain.proceed();
             } finally {
@@ -94,9 +97,9 @@ final class DockBackdropHook {
         boolean portrait = config.orientation == Configuration.ORIENTATION_PORTRAIT;
         float density = host.getResources().getDisplayMetrics().density;
         DockGeometry.Span x = DockGeometry.fit(nativeBounds.left, nativeBounds.right,
-                geometry.width(portrait), density, -content.getLeft(), host.getWidth() - content.getLeft());
+                f.geometry().width(portrait), density, -content.getLeft(), host.getWidth() - content.getLeft());
         DockGeometry.Span y = DockGeometry.fit(nativeBounds.top, nativeBounds.bottom,
-                geometry.height(portrait), density, -content.getTop(), host.getHeight() - content.getTop());
+                f.geometry().height(portrait), density, -content.getTop(), host.getHeight() - content.getTop());
         Brush brush = brushes.get();
         brush.path(x, y);
         if (x.end() <= x.start() || y.end() <= y.start()) return -1;
@@ -111,7 +114,7 @@ final class DockBackdropHook {
         return restore;
     }
 
-    private record Frame(View host, View content, Drawable drawable) {}
+    private record Frame(View host, View content, Drawable drawable, DockGeometry geometry) {}
     private static final class Brush implements DockGeometry.PointSink {
         final Path path = new Path();
         DockGeometry.Span lastX, lastY;

@@ -6,6 +6,7 @@ record DockGeometry(boolean enabled, int landscapeWidth, int landscapeHeight,
     static final String FILE_NAME = "launcher_dock_geometry";
     static final int LIMIT = 120;
     static final DockGeometry DEFAULT = new DockGeometry(true, 0, 0, 0, 0);
+    static final DockGeometry NATIVE = DEFAULT.withEnabled(false);
     private static final int STEPS = 24;
     private static final float[][] CORNER = new float[STEPS + 1][2];
     static {

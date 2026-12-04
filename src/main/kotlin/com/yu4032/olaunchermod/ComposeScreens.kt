@@ -31,7 +31,7 @@ private val CanvasColor = Color(0xFFF5F6F8)
 private val Accent = Color(0xFF2564D8)
 
 @Composable
-private fun ColorOsTheme(content: @Composable () -> Unit) {
+internal fun ColorOsTheme(content: @Composable () -> Unit) {
     val scheme = if (isSystemInDarkTheme()) darkColorScheme(
         primary = Color(0xFF9DBBFF),
         background = Color(0xFF131519),
@@ -60,7 +60,7 @@ private fun ColorOsTheme(content: @Composable () -> Unit) {
 }
 
 @Composable
-private fun SettingsSurface(title: String, subtitle: String, content: @Composable ColumnScope.() -> Unit) {
+internal fun SettingsSurface(title: String, subtitle: String, content: @Composable ColumnScope.() -> Unit) {
     Column(
         modifier = Modifier.fillMaxWidth().padding(bottom = 18.dp)
             .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(22.dp))
@@ -77,7 +77,7 @@ private fun SettingsSurface(title: String, subtitle: String, content: @Composabl
 }
 
 @Composable
-private fun PageFrame(title: String, summary: String, content: @Composable ColumnScope.() -> Unit) {
+internal fun PageFrame(title: String, summary: String, content: @Composable ColumnScope.() -> Unit) {
     Column(
         Modifier.fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
@@ -105,14 +105,22 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         setContent {
             ColorOsTheme {
-                GridPage { startActivity(Intent(this, MarginSettingsActivity::class.java)) }
+                GridPage(
+                    onOpenMargins = { startActivity(Intent(this, MarginSettingsActivity::class.java)) },
+                    onOpenIconFix = { startActivity(Intent(this, IconSettingsActivity::class.java)) },
+                    onOpenGestureBar = { startActivity(Intent(this, GestureBarSettingsActivity::class.java)) }
+                )
             }
         }
     }
 }
 
 @Composable
-private fun GridPage(onOpenMargins: () -> Unit) {
+private fun GridPage(
+    onOpenMargins: () -> Unit,
+    onOpenIconFix: () -> Unit,
+    onOpenGestureBar: () -> Unit
+) {
     var columns by rememberSaveable { mutableStateOf("8") }
     var rows by rememberSaveable { mutableStateOf("4") }
     var keepEmpty by rememberSaveable { mutableStateOf(true) }
@@ -122,7 +130,7 @@ private fun GridPage(onOpenMargins: () -> Unit) {
     val scope = rememberCoroutineScope()
 
     LaunchedEffect(Unit) {
-        val saved = RootBridge.read(RootBridge.GRID).split(Regex("\\s+"))
+        val saved = RootBridge.readConfig(RootBridge.GRID_FILE).split(Regex("\\s+"))
         if (saved.size >= 2 && saved[0].toIntOrNull() != null && saved[1].toIntOrNull() != null) {
             columns = saved[0]
             rows = saved[1]
@@ -182,15 +190,29 @@ private fun GridPage(onOpenMargins: () -> Unit) {
             Text(message, style = MaterialTheme.typography.bodySmall)
         }
 
-        SettingsSurface("工作区位置", "横屏、竖屏分别调整水平、顶部和底部留白，支持滑块、精确输入及重置。") {
+        SettingsSurface("工作区与 Dock 位置", "横屏、竖屏分别调整工作区边距及 Dock 栏垂直位移，支持滑块、精确输入及重置。") {
             FilledTonalButton(
                 modifier = Modifier.fillMaxWidth(),
                 onClick = onOpenMargins
-            ) { Text("进入工作区位置设置") }
+            ) { Text("进入工作区与 Dock 位置设置") }
         }
 
         SettingsSurface("指示器快捷入口", "指定点击「问小布」时打开的活动。") {
             IndicatorActivityControls()
+        }
+
+        SettingsSurface("图标替换", "将桌面应用图标替换为其他应用图标或自定义图片。") {
+            FilledTonalButton(
+                modifier = Modifier.fillMaxWidth(),
+                onClick = onOpenIconFix
+            ) { Text("进入图标替换设置") }
+        }
+
+        SettingsSurface("手势条自定义", "自定义桌面与系统界面底部手势条透明度、长度、粗细与位置，支持桌面设为 0% 隐藏。") {
+            FilledTonalButton(
+                modifier = Modifier.fillMaxWidth(),
+                onClick = onOpenGestureBar
+            ) { Text("进入手势条设置") }
         }
 
         SettingsSurface("运行状态", "模型加载边界与工作区测量报告。") {
@@ -217,17 +239,19 @@ class MarginSettingsActivity : ComponentActivity() {
 @Composable
 private fun MarginPage(onBack: () -> Unit) {
     var draft by remember { mutableStateOf(WorkspaceMarginConfig.DEFAULT) }
+    var dockDraft by remember { mutableStateOf(DockOffsetConfig.DEFAULT) }
     val currentOrientation = LocalConfiguration.current.orientation
     var portrait by rememberSaveable {
         mutableStateOf(currentOrientation == Configuration.ORIENTATION_PORTRAIT)
     }
     var loaded by remember { mutableStateOf(false) }
     var dirty by remember { mutableStateOf(false) }
-    var status by remember { mutableStateOf("正在读取边距…") }
+    var status by remember { mutableStateOf("正在读取位置设置…") }
     var saving by remember { mutableStateOf(false) }
     var initialLegacyAsymmetric by remember { mutableStateOf(false) }
     var showLegacyConfirm by remember { mutableStateOf(false) }
     var editAxis by remember { mutableIntStateOf(-1) }
+    var editDock by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val labels = listOf("水平距离偏移", "顶部距离偏移", "底部距离偏移")
     val details = listOf(
@@ -237,8 +261,9 @@ private fun MarginPage(onBack: () -> Unit) {
     )
 
     LaunchedEffect(Unit) {
-        val raw = RootBridge.readChecked(RootBridge.MARGINS)
-        if (raw == null) {
+        val raw = RootBridge.readConfigChecked(RootBridge.MARGINS_FILE)
+        val rawDock = RootBridge.readConfigChecked(RootBridge.DOCK_FILE)
+        if (raw == null || rawDock == null) {
             status = "无法以 Root 读取现有配置，已禁止覆盖保存。请先授权后重开设置。"
             loaded = false
             return@LaunchedEffect
@@ -246,11 +271,14 @@ private fun MarginPage(onBack: () -> Unit) {
         try {
             draft = if (raw.isBlank()) WorkspaceMarginConfig.DEFAULT
                 else WorkspaceMarginConfig.parse(raw)
+            dockDraft = if (rawDock.isBlank()) DockOffsetConfig.DEFAULT
+                else DockOffsetConfig.parse(rawDock)
             initialLegacyAsymmetric = draft.isLegacyAsymmetric()
             status = if (draft.isLegacy()) "已载入旧版四边距；编辑后转为横竖屏独立设置。"
                 else "参数已读取。调节滑块不会立即改动桌面。"
         } catch (error: IllegalArgumentException) {
             draft = WorkspaceMarginConfig.DEFAULT
+            dockDraft = DockOffsetConfig.DEFAULT
             status = "旧配置无效，未改动文件；需重新确认后保存。"
         }
         loaded = true
@@ -261,12 +289,18 @@ private fun MarginPage(onBack: () -> Unit) {
         draft = draft.with(portrait, axis, limited)
         dirty = true
     }
+    fun updateDock(value: Int) {
+        val limited = value.coerceIn(-DockOffsetConfig.LIMIT_DP, DockOffsetConfig.LIMIT_DP)
+        dockDraft = dockDraft.with(portrait, limited)
+        dirty = true
+    }
     fun applyNow() {
         if (!loaded || saving) return
         saving = true
         val snapshot = draft
+        val dockSnapshot = dockDraft
         scope.launch {
-            val ok = RootBridge.saveMargins(snapshot)
+            val ok = RootBridge.saveLayoutAdjustments(snapshot, dockSnapshot)
             saving = false
             status = if (ok) "设置已保存，桌面将重新启动。" else "保存失败，请检查 Root 授权。"
             if (ok) {
@@ -275,7 +309,7 @@ private fun MarginPage(onBack: () -> Unit) {
             }
         }
     }
-    PageFrame("工作区与 Dock", "COUI 风格 Compose 设置 · 横竖屏独立布局") {
+    PageFrame("工作区与 Dock 位置", "COUI 风格 Compose 设置 · 横竖屏独立布局") {
         TextButton(onClick = onBack) { Text("返回网格设置") }
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp),
             modifier = Modifier.fillMaxWidth()) {
@@ -292,7 +326,6 @@ private fun MarginPage(onBack: () -> Unit) {
                 label = { Text("竖屏布局") }
             )
         }
-        DockPositionSettings(portrait)
         DockGeometrySettings(portrait)
         SettingsSurface("工作区边距", "单位 dp · -600～600。0 为系统原始距离；上下值按当前屏幕剩余空间适配。") {
             for (axis in 0..2) {
@@ -325,16 +358,51 @@ private fun MarginPage(onBack: () -> Unit) {
                 if (axis < 2) HorizontalDivider()
             }
         }
+        val dockValue = dockDraft.get(portrait)
+        val dockDirection = when {
+            dockValue == 0 -> "当前：系统默认位置"
+            dockValue > 0 -> "当前：向下偏移 $dockValue dp（正值下移、负值上移）"
+            else -> "当前：向上偏移 ${-dockValue} dp（正值下移、负值上移）"
+        }
+        SettingsSurface("Dock 栏垂直位移", "单位 dp · -300～300。竖屏上移时会自动适配页面指示器与图标高度。") {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("垂直位移", fontWeight = FontWeight.SemiBold)
+                        Text(dockDirection, fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    TextButton(onClick = { editDock = true }) {
+                        Text("$dockValue dp", fontWeight = FontWeight.Bold)
+                    }
+                }
+                Slider(
+                    value = dockValue.toFloat(),
+                    onValueChange = { updateDock(it.roundToInt()) },
+                    valueRange = -DockOffsetConfig.LIMIT_DP.toFloat()..DockOffsetConfig.LIMIT_DP.toFloat()
+                )
+                Row(verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.End,
+                    modifier = Modifier.fillMaxWidth()) {
+                    TextButton(onClick = { updateDock(0) }) { Text("重置") }
+                    OutlinedButton(onClick = { updateDock(dockValue - 1) }) { Text("−") }
+                    Spacer(Modifier.width(8.dp))
+                    OutlinedButton(onClick = { updateDock(dockValue + 1) }) { Text("+") }
+                }
+            }
+        }
         SettingsSurface("重置与应用", "修改会先保留在本页面；保存时才写入配置并重启桌面。") {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(modifier = Modifier.weight(1f),
                     onClick = {
                         draft = draft.resetOrientation(portrait)
+                        dockDraft = dockDraft.resetOrientation(portrait)
                         dirty = true
                     }) { Text("重置当前方向") }
                 OutlinedButton(modifier = Modifier.weight(1f),
                     onClick = {
                         draft = WorkspaceMarginConfig.DEFAULT
+                        dockDraft = DockOffsetConfig.DEFAULT
                         dirty = true
                     }) { Text("全部恢复默认") }
             }
@@ -347,7 +415,7 @@ private fun MarginPage(onBack: () -> Unit) {
                     } else applyNow()
                 }
             ) {
-                Text(if (saving) "正在保存…" else "应用边距并重启桌面")
+                Text(if (saving) "正在保存…" else "应用位置并重启桌面")
             }
             Text(status, fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -386,6 +454,36 @@ private fun MarginPage(onBack: () -> Unit) {
             }
         )
     }
+    if (editDock) {
+        var valueText by remember(portrait) {
+            mutableStateOf(dockDraft.get(portrait).toString())
+        }
+        val parsed = valueText.toIntOrNull()
+        AlertDialog(
+            onDismissRequest = { editDock = false },
+            title = { Text("Dock 栏垂直位移") },
+            text = {
+                OutlinedTextField(
+                    value = valueText, onValueChange = { valueText = it },
+                    label = { Text("输入 -300～300 dp（正数下移，负数上移）") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text),
+                    singleLine = true
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = parsed != null && parsed in -DockOffsetConfig.LIMIT_DP..DockOffsetConfig.LIMIT_DP,
+                    onClick = {
+                        updateDock(parsed!!)
+                        editDock = false
+                    }
+                ) { Text("确定") }
+            },
+            dismissButton = {
+                TextButton(onClick = { editDock = false }) { Text("取消") }
+            }
+        )
+    }
     if (showLegacyConfirm) {
         AlertDialog(
             onDismissRequest = { showLegacyConfirm = false },
@@ -413,7 +511,7 @@ private fun DockGeometrySettings(portrait: Boolean) {
     var status by remember { mutableStateOf("正在读取 Dock 设置…") }
     val scope = rememberCoroutineScope()
     LaunchedEffect(Unit) {
-        val raw = RootBridge.readChecked(RootBridge.DOCK_GEOMETRY)
+        val raw = RootBridge.readConfigChecked(RootBridge.DOCK_GEOMETRY_FILE)
         if (raw == null) {
             status = "无法读取配置，请检查 Root 授权。"
         } else {
@@ -469,50 +567,4 @@ private fun DockDimension(label: String, value: Int, limit: Int, enabled: Boolea
     }
     Slider(value = value.toFloat(), onValueChange = { onChange(it.roundToInt()) },
         valueRange = -limit.toFloat()..limit.toFloat(), enabled = enabled)
-}
-
-@Composable
-private fun DockPositionSettings(portrait: Boolean) {
-    var saved by remember { mutableStateOf<DockOffsetConfig?>(null) }
-    var draft by remember { mutableStateOf(DockOffsetConfig.DEFAULT) }
-    var saving by remember { mutableStateOf(false) }
-    var status by remember { mutableStateOf("正在读取 Dock 位置…") }
-    val scope = rememberCoroutineScope()
-    LaunchedEffect(Unit) {
-        val raw = RootBridge.readChecked(RootBridge.DOCK_POSITION)
-        val parsed = raw?.let { text -> runCatching {
-            if (text.isBlank()) DockOffsetConfig.DEFAULT else DockOffsetConfig.parse(text)
-        }.getOrNull() }
-        if (parsed != null) {
-            saved = parsed
-            draft = parsed
-        }
-        status = when {
-            raw == null -> "无法读取配置，请检查 Root 授权。"
-            parsed == null -> "位置配置格式无效，未覆盖。"
-            else -> ""
-        }
-    }
-    val editable = saved != null && !saving
-    val value = draft.get(portrait)
-    SettingsSurface("Dock 位置", "移动整个 Dock：正值下移，负值上移；与底板尺寸独立。") {
-        DockDimension("垂直位移", value, DockOffsetConfig.LIMIT_DP, editable) {
-            draft = draft.with(portrait, it)
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(enabled = editable && value != 0,
-                onClick = { draft = draft.resetOrientation(portrait) }) { Text("重置当前方向") }
-            Button(enabled = editable && saved != draft, onClick = {
-                val snapshot = draft
-                saving = true
-                scope.launch {
-                    val ok = RootBridge.saveDockPosition(snapshot)
-                    if (ok) saved = snapshot
-                    status = if (ok) "已保存，桌面重新启动后生效。" else "保存或重启桌面失败。"
-                    saving = false
-                }
-            }) { Text(if (saving) "正在保存…" else "应用位置") }
-        }
-        if (status.isNotEmpty()) Text(status, style = MaterialTheme.typography.bodySmall)
-    }
 }
