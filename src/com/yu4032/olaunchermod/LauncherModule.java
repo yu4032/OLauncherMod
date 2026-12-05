@@ -1522,6 +1522,7 @@ public final class LauncherModule extends XposedModule {
         // Hook mHotseatParam#e(boolean) and expand TaskbarUtils.getTaskbarWindowSpecHeight
         // so Home Hotseat, in-app pull-out Taskbar, blur pill, and stash height stay in sync.
         installDockOffsetHook(loader);
+        DockStyleHooks.install(this, loader, configStore);
         try {
             new DockBackdropHook(this, this::dockGeometry).install(loader);
         } catch (ReflectiveOperationException | RuntimeException error) {

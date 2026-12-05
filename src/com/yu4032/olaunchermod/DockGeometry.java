@@ -5,6 +5,7 @@ record DockGeometry(boolean enabled, int landscapeWidth, int landscapeHeight,
         int portraitWidth, int portraitHeight) {
     static final String FILE_NAME = "launcher_dock_geometry";
     static final int LIMIT = 120;
+    static final int HEIGHT_LIMIT = 600;
     static final DockGeometry DEFAULT = new DockGeometry(true, 0, 0, 0, 0);
     static final DockGeometry NATIVE = DEFAULT.withEnabled(false);
     private static final int STEPS = 24;
@@ -18,8 +19,11 @@ record DockGeometry(boolean enabled, int landscapeWidth, int landscapeHeight,
     }
 
     DockGeometry {
-        for (int v : new int[]{landscapeWidth, landscapeHeight, portraitWidth, portraitHeight}) {
-            if (v < -LIMIT || v > LIMIT) throw new IllegalArgumentException("Dock offset out of range");
+        for (int w : new int[]{landscapeWidth, portraitWidth}) {
+            if (w < -LIMIT || w > LIMIT) throw new IllegalArgumentException("Dock width offset out of range");
+        }
+        for (int h : new int[]{landscapeHeight, portraitHeight}) {
+            if (h < -LIMIT || h > HEIGHT_LIMIT) throw new IllegalArgumentException("Dock height offset out of range");
         }
     }
 

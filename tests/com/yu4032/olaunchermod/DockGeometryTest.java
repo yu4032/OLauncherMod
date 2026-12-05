@@ -17,6 +17,17 @@ public class DockGeometryTest {
     @Test(expected = IllegalArgumentException.class)
     public void rejectsOffsetsOutOfRange() { DockGeometry.parse("1 121 0 0 0"); }
 
+    @Test
+    public void allowsExpandedPositiveHeightWithinDragLayer() {
+        DockGeometry config = DockGeometry.DEFAULT.withSize(false, 0, 300).withSize(true, 0, 600);
+        assertEquals(config, DockGeometry.parse(config.serialize()));
+        assertEquals(300, config.height(false));
+        assertEquals(600, config.height(true));
+        // Growing past Hotseat's 252px height is allowed up to DragLayer's height (1904px).
+        DockGeometry.Span expanded = DockGeometry.fit(0, 252, 200, 3, -1608, 296);
+        assertEquals(new DockGeometry.Span(-556, 296), expanded);
+    }
+
     @Test(expected = IllegalArgumentException.class)
     public void rejectsUnknownSwitchValue() { DockGeometry.parse("2 0 0 0 0"); }
 

@@ -327,6 +327,7 @@ private fun MarginPage(onBack: () -> Unit) {
             )
         }
         DockGeometrySettings(portrait)
+        DockStyleSettings(portrait)
         SettingsSurface("工作区边距", "单位 dp · -600～600。0 为系统原始距离；上下值按当前屏幕剩余空间适配。") {
             for (axis in 0..2) {
                 val value = draft.get(portrait, axis)
@@ -524,7 +525,8 @@ private fun DockGeometrySettings(portrait: Boolean) {
         }
     }
     val editable = saved != null && !saving
-    val limit = DockGeometry.LIMIT
+    val widthLimit = DockGeometry.LIMIT
+    val heightLimit = DockGeometry.HEIGHT_LIMIT
     SettingsSurface("Dock 外观", "iOS 风格超椭圆 · 仅调整桌面底板，横竖屏独立。") {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("使用超椭圆底板", modifier = Modifier.weight(1f))
@@ -533,10 +535,10 @@ private fun DockGeometrySettings(portrait: Boolean) {
         }
         val width = draft.width(portrait)
         val height = draft.height(portrait)
-        DockDimension("宽度偏移", width, limit, editable && draft.enabled()) {
+        DockDimension("宽度偏移", width, -widthLimit, widthLimit, editable && draft.enabled()) {
             draft = draft.withSize(portrait, it, height)
         }
-        DockDimension("高度偏移", height, limit, editable && draft.enabled()) {
+        DockDimension("高度偏移", height, -widthLimit, heightLimit, editable && draft.enabled()) {
             draft = draft.withSize(portrait, width, it)
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -558,13 +560,149 @@ private fun DockGeometrySettings(portrait: Boolean) {
 }
 
 @Composable
-private fun DockDimension(label: String, value: Int, limit: Int, enabled: Boolean,
+private fun DockDimension(label: String, value: Int, minLimit: Int, maxLimit: Int, enabled: Boolean,
     onChange: (Int) -> Unit) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text("$label：$value dp", modifier = Modifier.weight(1f))
-        TextButton(enabled = enabled && value > -limit, onClick = { onChange(value - 1) }) { Text("−") }
-        TextButton(enabled = enabled && value < limit, onClick = { onChange(value + 1) }) { Text("+") }
+        TextButton(enabled = enabled && value > minLimit, onClick = { onChange(value - 1) }) { Text("−") }
+        TextButton(enabled = enabled && value < maxLimit, onClick = { onChange(value + 1) }) { Text("+") }
     }
     Slider(value = value.toFloat(), onValueChange = { onChange(it.roundToInt()) },
-        valueRange = -limit.toFloat()..limit.toFloat(), enabled = enabled)
+        valueRange = minLimit.toFloat()..maxLimit.toFloat(), enabled = enabled)
+}
+
+@Composable
+private fun DockStyleSettings(portrait: Boolean) {
+    var saved by remember { mutableStateOf<DockStyleConfig?>(null) }
+    var draft by remember { mutableStateOf(DockStyleConfig.DEFAULT) }
+    var saving by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf("正在读取间距与分隔符配置…") }
+    val scope = rememberCoroutineScope()
+
+    LaunchedEffect(Unit) {
+        val current = RootBridge.readDockStyle()
+        if (current == null) {
+            status = "无法读取配置，请检查 Root 授权。"
+        } else {
+            saved = current
+            draft = current
+            status = ""
+        }
+    }
+
+    val editable = saved != null && !saving
+    val spacing = draft.spacingDp(portrait)
+    val argb = draft.dividerColorArgb()
+    val alpha = (argb ushr 24) and 0xFF
+    val red = (argb ushr 16) and 0xFF
+    val green = (argb ushr 8) and 0xFF
+    val blue = argb and 0xFF
+
+    fun withArgb(a: Int = alpha, r: Int = red, g: Int = green, b: Int = blue) {
+        val color = ((a and 0xFF) shl 24) or ((r and 0xFF) shl 16) or ((g and 0xFF) shl 8) or (b and 0xFF)
+        draft = DockStyleConfig(
+            draft.landscapeSpacingDp(), draft.portraitSpacingDp(),
+            draft.dividerEnabled(), draft.dividerWidthDp(),
+            draft.dividerHeightPercent(), draft.dividerOffsetYDp(),
+            draft.dividerCustomColor(), color
+        )
+    }
+
+    SettingsSurface("Dock 图标间距与分隔符", "横竖屏独立调整图标间距，自定义分隔符粗细、高度、位置与颜色（桌面与应用内 Dock 同步）。") {
+        DockDimension("图标间距偏移", spacing,
+            DockStyleConfig.MIN_SPACING_DP, DockStyleConfig.MAX_SPACING_DP, editable) {
+            draft = draft.withSpacing(portrait, it)
+        }
+        HorizontalDivider()
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("显示分隔符", modifier = Modifier.weight(1f))
+            Switch(
+                checked = draft.dividerEnabled(),
+                enabled = editable,
+                onCheckedChange = {
+                    draft = DockStyleConfig(
+                        draft.landscapeSpacingDp(), draft.portraitSpacingDp(),
+                        it, draft.dividerWidthDp(), draft.dividerHeightPercent(),
+                        draft.dividerOffsetYDp(), draft.dividerCustomColor(), draft.dividerColorArgb()
+                    )
+                }
+            )
+        }
+        if (draft.dividerEnabled()) {
+            DockDimension("分隔符粗细（0=默认）", draft.dividerWidthDp(),
+                0, DockStyleConfig.MAX_DIVIDER_WIDTH_DP, editable) {
+                draft = DockStyleConfig(
+                    draft.landscapeSpacingDp(), draft.portraitSpacingDp(),
+                    draft.dividerEnabled(), it, draft.dividerHeightPercent(),
+                    draft.dividerOffsetYDp(), draft.dividerCustomColor(), draft.dividerColorArgb()
+                )
+            }
+            DockDimension("分隔符高度比例（%）", draft.dividerHeightPercent(),
+                DockStyleConfig.MIN_DIVIDER_HEIGHT_PERCENT, DockStyleConfig.MAX_DIVIDER_HEIGHT_PERCENT, editable) {
+                draft = DockStyleConfig(
+                    draft.landscapeSpacingDp(), draft.portraitSpacingDp(),
+                    draft.dividerEnabled(), draft.dividerWidthDp(), it,
+                    draft.dividerOffsetYDp(), draft.dividerCustomColor(), draft.dividerColorArgb()
+                )
+            }
+            DockDimension("分隔符垂直偏移", draft.dividerOffsetYDp(),
+                -DockStyleConfig.MAX_DIVIDER_OFFSET_Y_DP, DockStyleConfig.MAX_DIVIDER_OFFSET_Y_DP, editable) {
+                draft = DockStyleConfig(
+                    draft.landscapeSpacingDp(), draft.portraitSpacingDp(),
+                    draft.dividerEnabled(), draft.dividerWidthDp(), draft.dividerHeightPercent(),
+                    it, draft.dividerCustomColor(), draft.dividerColorArgb()
+                )
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("自定义分隔符颜色", modifier = Modifier.weight(1f))
+                Switch(
+                    checked = draft.dividerCustomColor(),
+                    enabled = editable,
+                    onCheckedChange = {
+                        draft = DockStyleConfig(
+                            draft.landscapeSpacingDp(), draft.portraitSpacingDp(),
+                            draft.dividerEnabled(), draft.dividerWidthDp(), draft.dividerHeightPercent(),
+                            draft.dividerOffsetYDp(), it, draft.dividerColorArgb()
+                        )
+                    }
+                )
+            }
+            if (draft.dividerCustomColor()) {
+                DockColorChannel("红 R", red, editable) { withArgb(r = it) }
+                DockColorChannel("绿 G", green, editable) { withArgb(g = it) }
+                DockColorChannel("蓝 B", blue, editable) { withArgb(b = it) }
+                DockColorChannel("透明度 A", alpha, editable) { withArgb(a = it) }
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(
+                enabled = editable && draft != DockStyleConfig.DEFAULT,
+                onClick = { draft = DockStyleConfig.DEFAULT }
+            ) { Text("恢复默认") }
+            Button(
+                enabled = editable && saved != draft,
+                modifier = Modifier.weight(1f),
+                onClick = {
+                    val snapshot = draft
+                    saving = true
+                    scope.launch {
+                        val ok = RootBridge.saveDockStyle(snapshot)
+                        if (ok) saved = snapshot
+                        status = if (ok) "已保存，桌面重新启动后生效。" else "保存或重启桌面失败。"
+                        saving = false
+                    }
+                }
+            ) { Text(if (saving) "正在保存…" else "应用间距与分隔符") }
+        }
+        if (status.isNotEmpty()) Text(status, style = MaterialTheme.typography.bodySmall)
+    }
+}
+
+@Composable
+private fun DockColorChannel(label: String, value: Int, enabled: Boolean, onChange: (Int) -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text("$label：$value", modifier = Modifier.weight(1f), fontSize = 12.sp)
+    }
+    Slider(value = value.toFloat(), onValueChange = { onChange(it.roundToInt()) },
+        valueRange = 0f..255f, enabled = enabled)
 }

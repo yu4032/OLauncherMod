@@ -119,6 +119,17 @@ internal object RootBridge {
     suspend fun saveDockGeometry(config: DockGeometry): Boolean =
         writeConfig(DOCK_GEOMETRY_FILE, config.serialize())
 
+    suspend fun readDockStyle(): DockStyleConfig? {
+        val raw = readConfigChecked(DockStyleConfig.FILE_NAME) ?: return null
+        return runCatching { DockStyleConfig.parse(raw) }.getOrDefault(DockStyleConfig.DEFAULT)
+    }
+
+    suspend fun saveDockStyle(config: DockStyleConfig): Boolean {
+        val content = config.serialize()
+        require(content.matches(Regex("[-0-9A-Fa-f ]+")))
+        return writeConfig(DockStyleConfig.FILE_NAME, content, restartLauncher = true)
+    }
+
     suspend fun readIndicatorActivity(): IndicatorActivityConfig? =
         readConfigChecked(INDICATOR_FILE)?.let(IndicatorActivityConfig::parse)
 
