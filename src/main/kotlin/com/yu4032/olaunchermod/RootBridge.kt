@@ -12,6 +12,7 @@ internal object RootBridge {
     const val DIR = ModuleConfigStore.LEGACY_EXTERNAL_DIR
     const val GRID_FILE = ModuleConfigStore.GRID_FILE
     const val MARGINS_FILE = ModuleConfigStore.MARGINS_FILE
+    const val DOCK_GEOMETRY_FILE = DockGeometry.FILE_NAME
     const val DOCK_FILE = ModuleConfigStore.DOCK_FILE
     private const val INDICATOR_FILE = ModuleConfigStore.INDICATOR_FILE
 
@@ -114,6 +115,9 @@ internal object RootBridge {
             $restartCmd
         """.trimIndent()).ok
     }
+
+    suspend fun saveDockGeometry(config: DockGeometry): Boolean =
+        writeConfig(DOCK_GEOMETRY_FILE, config.serialize())
 
     suspend fun readIndicatorActivity(): IndicatorActivityConfig? =
         readConfigChecked(INDICATOR_FILE)?.let(IndicatorActivityConfig::parse)

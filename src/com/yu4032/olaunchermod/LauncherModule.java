@@ -57,6 +57,27 @@ public final class LauncherModule extends XposedModule {
     private final ThreadLocal<Boolean> checkingStoredWorkspaceCells = new ThreadLocal<>();
     private final ThreadLocal<Boolean> migrationResetPending = new ThreadLocal<>();
 
+    private volatile DockGeometry dockGeometry;
+
+    private DockGeometry dockGeometry() {
+        DockGeometry current = dockGeometry;
+        if (current != null) return current;
+        synchronized (this) {
+            if (dockGeometry != null) return dockGeometry;
+            ModuleConfigStore.ReadResult result = configStore.readFirstLine(DockGeometry.FILE_NAME);
+            if (result.line() == null && (!result.storageReady() || result.error() != null)) {
+                return DockGeometry.NATIVE;
+            }
+            try {
+                dockGeometry = DockGeometry.parse(result.line());
+            } catch (IllegalArgumentException error) {
+                dockGeometry = DockGeometry.NATIVE;
+                log(Log.WARN, TAG, "invalid Dock geometry; leaving native appearance: " + error);
+            }
+            return dockGeometry;
+        }
+    }
+
     private void refresh() {
         if (configInitialized) return;
         synchronized (this) {
@@ -1501,6 +1522,11 @@ public final class LauncherModule extends XposedModule {
         // Hook mHotseatParam#e(boolean) and expand TaskbarUtils.getTaskbarWindowSpecHeight
         // so Home Hotseat, in-app pull-out Taskbar, blur pill, and stash height stay in sync.
         installDockOffsetHook(loader);
+        try {
+            new DockBackdropHook(this, this::dockGeometry).install(loader);
+        } catch (ReflectiveOperationException | RuntimeException error) {
+            log(Log.WARN, TAG, "Dock backdrop hook unavailable: " + error);
+        }
 
         installPortraitViewportHook(loader);
 
