@@ -34,6 +34,9 @@ final class DockBackdropHook {
 
     private Field renderNodeField;
     private boolean renderNodeChecked;
+    private volatile RenderNode unclippedHotseatNode;
+    private volatile View unclippedHotseatView;
+    private volatile View unclippedHotseatContent;
 
     DockBackdropHook(XposedModule module, Supplier<DockGeometry> geometrySource) {
         this.module = module;
@@ -52,8 +55,14 @@ final class DockBackdropHook {
 
         module.hook(onDraw).intercept(chain -> {
             DockGeometry geometry = geometrySource.get();
-            if (!geometry.enabled()) return chain.proceed();
             View host = (View) chain.getThisObject();
+            View dragLayer = host.getParent() instanceof View ? (View) host.getParent() : null;
+            if (!geometry.enabled()) {
+                unclippedHotseatNode = null;
+                unclippedHotseatView = null;
+                unclippedHotseatContent = null;
+                return chain.proceed();
+            }
             Drawable drawable;
             View content;
             try {
@@ -62,18 +71,104 @@ final class DockBackdropHook {
             } catch (IllegalAccessException | ClassCastException error) {
                 return chain.proceed();
             }
+            updateHostClipping(host, content, dragLayer, drawable, geometry);
             if (drawable == null || content == null) return chain.proceed();
             ensureDrawHook(drawable.getClass());
-            View dragLayer = host.getParent() instanceof View ? (View) host.getParent() : null;
-            updateHostClipping(host, content, dragLayer, drawable, geometry);
             Frame previous = active.get();
             active.set(new Frame(host, content, dragLayer, drawable, geometry));
             try {
                 return chain.proceed();
             } finally {
                 if (previous == null) active.remove(); else active.set(previous);
+                updateHostClipping(host, content, dragLayer, drawable, geometry);
             }
         });
+        try {
+            Method setClipToBounds = HookSymbols.method(
+                    RenderNode.class, "setClipToBounds", boolean.class, false, false, boolean.class);
+            module.hook(setClipToBounds).intercept(chain -> {
+                if (chain.getThisObject() == unclippedHotseatNode
+                        && Boolean.TRUE.equals(chain.getArg(0))) {
+                    return chain.proceed(new Object[]{Boolean.FALSE});
+                }
+                return chain.proceed();
+            });
+            Method setUseCompositingLayer = HookSymbols.method(
+                    RenderNode.class, "setUseCompositingLayer", boolean.class, false, false,
+                    boolean.class, Paint.class);
+            module.hook(setUseCompositingLayer).intercept(chain -> {
+                if (chain.getThisObject() == unclippedHotseatNode
+                        && Boolean.TRUE.equals(chain.getArg(0))) {
+                    return chain.proceed(new Object[]{Boolean.FALSE, null});
+                }
+                return chain.proceed();
+            });
+            Method setHasOverlappingRendering = HookSymbols.method(
+                    RenderNode.class, "setHasOverlappingRendering", boolean.class, false, false,
+                    boolean.class);
+            module.hook(setHasOverlappingRendering).intercept(chain -> {
+                if (chain.getThisObject() == unclippedHotseatNode
+                        && Boolean.TRUE.equals(chain.getArg(0))) {
+                    return chain.proceed(new Object[]{Boolean.FALSE});
+                }
+                return chain.proceed();
+            });
+        } catch (Throwable error) {
+            module.log(Log.WARN, TAG, "RenderNode unclipping guard unavailable: " + error);
+        }
+        try {
+            Class<?> asyncAnimClass = Class.forName(
+                    "com.oplus.animation.OplusAsyncAnimatorUtils", false, loader);
+            Method setAsyncAlpha = HookSymbols.method(
+                    asyncAnimClass, "setAlpha", boolean.class, true, false, View.class, float.class);
+            module.hook(setAsyncAlpha).intercept(chain -> {
+                View target = (View) chain.getArg(0);
+                float alpha = (Float) chain.getArg(1);
+                if (target != null && target == unclippedHotseatView && alpha < 1.0f) {
+                    // Setting alpha < 1 on OplusHotseat's RenderNode during lockscreen unlock
+                    // forces HWUI to allocate an offscreen FBO of Hotseat's native height (268px),
+                    // slicing off the expanded Dock backdrop. Keep Hotseat at alpha=1 and fade its
+                    // icons container instead.
+                    View iconsView = unclippedHotseatContent;
+                    if (iconsView != null) {
+                        chain.proceed(new Object[]{iconsView, alpha});
+                    }
+                    return chain.proceed(new Object[]{target, 1.0f});
+                }
+                if (target != null && target == unclippedHotseatView && alpha >= 1.0f) {
+                    View iconsView = unclippedHotseatContent;
+                    if (iconsView != null) {
+                        chain.proceed(new Object[]{iconsView, 1.0f});
+                    }
+                }
+                return chain.proceed();
+            });
+        } catch (Throwable error) {
+            module.log(Log.WARN, TAG, "OplusAsyncAnimatorUtils.setAlpha guard unavailable: " + error);
+        }
+        try {
+            Method onLayout = HookSymbols.method(hotseat, "onLayout", void.class, false, false,
+                    boolean.class, int.class, int.class, int.class, int.class);
+            module.hook(onLayout).intercept(chain -> {
+                Object result = chain.proceed();
+                Object self = chain.getThisObject();
+                if (!hotseat.isInstance(self)) return result;
+                DockGeometry geometry = geometrySource.get();
+                if (!geometry.enabled()) return result;
+                View host = (View) self;
+                View dragLayer = host.getParent() instanceof View ? (View) host.getParent() : null;
+                Drawable drawable = null;
+                View content = null;
+                try {
+                    drawable = (Drawable) backdrop.get(host);
+                    content = (View) icons.get(host);
+                } catch (IllegalAccessException | ClassCastException ignored) {}
+                updateHostClipping(host, content, dragLayer, drawable, geometry);
+                return result;
+            });
+        } catch (Throwable error) {
+            module.log(Log.WARN, TAG, "Hotseat onLayout unclipping hook unavailable: " + error);
+        }
         module.log(Log.INFO, TAG, "Home Dock superellipse backdrop hook registered");
         installTaskbarBackdropHook(loader);
     }
@@ -365,25 +460,47 @@ final class DockBackdropHook {
             Object nodeObj = renderNodeField.get(host);
             if (!(nodeObj instanceof RenderNode node)) return;
             boolean overflow = exceedsHostVertically(host, content, dragLayer, drawable, geometry);
-            // Only disable RenderNode bounds clipping when custom height exceeds Hotseat's bounds;
-            // drawing stays inside OplusHotseat.onDraw so all native animations & lifecycle stay intact.
+            unclippedHotseatNode = overflow ? node : null;
+            unclippedHotseatView = overflow ? host : null;
+            unclippedHotseatContent = overflow ? content : null;
+            if (overflow && dragLayer instanceof ViewGroup vg && vg.getClipChildren()) {
+                // DragLayer.dispatchDraw() checks FLAG_CLIP_CHILDREN and re-applies
+                // clipToBounds on child RenderNodes during startup/rotation frames.
+                vg.setClipChildren(false);
+                vg.postInvalidateOnAnimation();
+            }
+            // Only disable RenderNode bounds clipping & offscreen compositing layers when custom
+            // height exceeds Hotseat's bounds; drawing stays inside OplusHotseat.onDraw so all
+            // native animations & lifecycle stay intact without FBO height clipping during
+            // startup, rotation, or lockscreen unlock animations.
             node.setClipToBounds(!overflow);
+            if (overflow) {
+                node.setUseCompositingLayer(false, null);
+                node.setHasOverlappingRendering(false);
+            } else {
+                node.setHasOverlappingRendering(true);
+            }
         } catch (Throwable ignored) {}
     }
 
     private static boolean exceedsHostVertically(
             View host, View content, View dragLayer, Drawable drawable, DockGeometry geometry) {
         if (dragLayer == null || dragLayer.getHeight() <= host.getHeight()) return false;
-        Rect nativeBounds = drawable.getBounds();
-        if (nativeBounds.isEmpty()) return false;
         Configuration config = host.getResources().getConfiguration();
         boolean portrait = config.orientation == Configuration.ORIENTATION_PORTRAIT;
-        if (geometry.height(portrait) <= 0) return false;
+        int heightOffset = geometry.height(portrait);
+        if (heightOffset <= 0) return false;
+        if (drawable == null || content == null) return true;
+        Rect nativeBounds = drawable.getBounds();
+        // On the first frame after startup or rotation, OplusHotseat.onDraw has not
+        // assigned mDockerBackgroundDrawable bounds yet; keep clipping disabled so
+        // the expanded backdrop is never clipped to native Hotseat height.
+        if (nativeBounds.isEmpty()) return true;
         float density = host.getResources().getDisplayMetrics().density;
         float minY = -host.getTop() - content.getTop();
         float maxY = dragLayer.getHeight() - host.getTop() - content.getTop();
         DockGeometry.Span y = DockGeometry.fit(nativeBounds.top, nativeBounds.bottom,
-                geometry.height(portrait), density, minY, maxY);
+                heightOffset, density, minY, maxY);
         return y.start() < -content.getTop() || y.end() > host.getHeight() - content.getTop();
     }
 
