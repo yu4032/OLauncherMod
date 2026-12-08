@@ -12,6 +12,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
 
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.Collections;
@@ -29,6 +30,10 @@ import io.github.libxposed.api.XposedModule;
  */
 final class DockBackdropHook {
     private static final String TAG = "OLauncherMod";
+    private static final float G2_RADIUS_FACTOR = 0.44f;
+    private static final float G2_WEIGHT = 3.0f;
+    private static final int G2_CORNER_TYPE = 1;
+
     private final XposedModule module;
     private final Supplier<DockGeometry> geometrySource;
     private final Set<Class<?>> seen = new HashSet<>();
@@ -37,6 +42,7 @@ final class DockBackdropHook {
 
     private final Map<View, ExpandedBox> expandedBoxes =
             Collections.synchronizedMap(new WeakHashMap<>());
+    private volatile G2PathEngine g2PathEngine;
 
     DockBackdropHook(XposedModule module, Supplier<DockGeometry> geometrySource) {
         this.module = module;
@@ -75,9 +81,27 @@ final class DockBackdropHook {
                 if (previous == null) active.remove(); else active.set(previous);
             }
         });
+        initG2PathEngine(loader);
         installHotseatContainerExpansion(hotseat);
         module.log(Log.INFO, TAG, "Home Dock superellipse backdrop hook registered");
         installTaskbarBackdropHook(loader);
+    }
+
+    private void initG2PathEngine(ClassLoader loader) {
+        try {
+            Class<?> smoothPathClass = Class.forName(
+                    "com.oplus.graphics.OplusPathSmooth", false, loader);
+            Constructor<?> ctor = smoothPathClass.getConstructor(Path.class);
+            Method addSmooth = HookSymbols.method(smoothPathClass, "addSmoothRoundRect",
+                    void.class, false, false,
+                    float.class, float.class, float.class, float.class,
+                    float.class, float.class, float.class, Path.Direction.class);
+            g2PathEngine = new G2PathEngine(ctor, addSmooth);
+            module.log(Log.INFO, TAG, "Home Dock native G2 path engine active (OplusPathSmooth)");
+        } catch (Throwable error) {
+            g2PathEngine = null;
+            module.log(Log.WARN, TAG, "OplusPathSmooth unavailable, falling back to DockGeometry.contour: " + error);
+        }
     }
 
     /**
@@ -290,10 +314,10 @@ final class DockBackdropHook {
             Field bgInterfaceField,
             Class<?> baseBgClass,
             Method getBgView) {
-        final float g2RadiusFactor = 0.44f;
+        final float g2RadiusFactor = G2_RADIUS_FACTOR;
         final float nativeRadiusFactor = 0.36f;
-        final float g2Weight = 3.0f;
-        final int g2CornerType = 1;
+        final float g2Weight = G2_WEIGHT;
+        final int g2CornerType = G2_CORNER_TYPE;
         try {
             final ThreadLocal<Boolean> inApplyBlur = new ThreadLocal<>();
             Method applyBlur = HookSymbols.method(
@@ -476,7 +500,7 @@ final class DockBackdropHook {
         DockGeometry.Span y = DockGeometry.fit(nativeBounds.top, nativeBounds.bottom,
                 f.geometry().height(portrait), density, -content.getTop(), host.getHeight() - content.getTop());
         Brush brush = brushes.get();
-        brush.path(x, y);
+        brush.path(x, y, g2PathEngine);
         if (x.end() <= x.start() || y.end() <= y.start()) return -1;
         // Map native bounds onto the custom outline on the existing hardware canvas.
         // Do not use an offscreen layer: the native backdrop node needs the wallpaper behind it.
@@ -493,6 +517,21 @@ final class DockBackdropHook {
         int extraTotal() { return extraTop + extraBottom; }
     }
 
+    private record G2PathEngine(Constructor<?> ctor, Method addSmoothRoundRect) {
+        boolean apply(Path path, float left, float top, float right, float bottom) {
+            try {
+                float radius = Math.min(right - left, bottom - top) * G2_RADIUS_FACTOR;
+                Object smoothPath = ctor.newInstance(path);
+                addSmoothRoundRect.invoke(
+                        smoothPath, left, top, right, bottom,
+                        radius, radius, G2_WEIGHT, Path.Direction.CW);
+                return !path.isEmpty();
+            } catch (Throwable ignored) {
+                return false;
+            }
+        }
+    }
+
     private record Frame(
             View host,
             View content,
@@ -502,11 +541,17 @@ final class DockBackdropHook {
     private static final class Brush implements DockGeometry.PointSink {
         final Path path = new Path();
         DockGeometry.Span lastX, lastY;
+        G2PathEngine lastEngine;
         boolean first;
-        void path(DockGeometry.Span x, DockGeometry.Span y) {
-            if (x.equals(lastX) && y.equals(lastY)) return;
+        void path(DockGeometry.Span x, DockGeometry.Span y, G2PathEngine engine) {
+            if (x.equals(lastX) && y.equals(lastY) && engine == lastEngine) return;
             lastX = x;
             lastY = y;
+            lastEngine = engine;
+            path.rewind();
+            if (engine != null && engine.apply(path, x.start(), y.start(), x.end(), y.end())) {
+                return;
+            }
             first = true;
             path.rewind();
             DockGeometry.contour(x.start(), y.start(), x.end(), y.end(), this);

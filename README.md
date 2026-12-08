@@ -77,11 +77,11 @@ ColorOS 新平板布局的 `OplusLoaderCursor.checkItemPlacement()` 不总是使
 
 ## Dock 几何、样式自定义与页面指示器偏移
 
-- **Dock 背景几何与容器级高度扩展**（`launcher_dock_geometry`）：支持横竖屏独立调节 Dock 背景宽/高偏移（高度上限 `600 dp`）并启用超椭圆轮廓。
-  - **桌面 Dock（`OplusHotseat`）**：正向高度扩展时，直接在 `OplusHotseat.setWindowInsets(Rect)` 与 `onMeasure` 中对称扩大容器自身高度、补偿 `bottomMargin` 并设置上下 `padding`，内部图标容器 `mShortcutsAndWidgets` 仍按原生高度测量并停留在原生像素坐标；扩展后的背景完全位于 `OplusHotseat` 自身 View/RenderNode 边界内，冷启动、横竖屏旋转、锁屏解锁淡入等系统动画全程不发生裁剪。
-  - **应用内拖出 Dock（Taskbar）**：拦截 `OplusTaskbarView.getBgLayoutBounds()` 与 `BaseTransientTaskbarBackground.layoutBackground()` 使模糊层与阴影/描边层共享同一自定义尺寸并垂直居中；同时通过 ColorOS 原生 G2 连续超椭圆接口（`SurfaceControl.Transaction.setCornerRadiusExt(..., type=1)` 与 `OplusCanvasSmooth`）保持模糊边缘与 1px 描边曲线同源贴合。
+- **Dock 背景几何与容器级高度扩展**（`launcher_dock_geometry`）：支持横竖屏独立调节 Dock 背景宽/高偏移（高度上限 `600 dp`），并统一使用 ColorOS 原生 **G2 连续超椭圆引擎**（`0.44f * height` + `weight = 3.0f`）。
+  - **桌面 Dock（`OplusHotseat`）**：使用 `OplusPathSmooth.addSmoothRoundRect(...)` 生成原生 G2 超椭圆裁剪路径（不可用时自动回退至 `DockGeometry.contour`）；正向高度扩展时，直接在 `OplusHotseat.setWindowInsets(Rect)` 与 `onMeasure` 中对称扩大容器自身高度、补偿 `bottomMargin` 并设置上下 `padding`，内部图标容器 `mShortcutsAndWidgets` 仍按原生高度测量并停留在原生像素坐标；扩展后的背景完全位于 `OplusHotseat` 自身 View/RenderNode 边界内，冷启动、横竖屏旋转、锁屏解锁淡入等系统动画全程不发生裁剪。
+  - **应用内拖出 Dock（Taskbar）**：拦截 `OplusTaskbarView.getBgLayoutBounds()` 与 `BaseTransientTaskbarBackground.layoutBackground()` 使模糊层与阴影/描边层共享同一自定义尺寸并垂直居中；同时通过 `SurfaceControl.Transaction.setCornerRadiusExt(..., type=1)` 与 `OplusCanvasSmooth` 保持与桌面 Dock 完全一致的 G2 曲线。
 - **Dock 图标间距偏移与分隔符自定义**（`launcher_dock_style`）：参考 LiquidDock 交互，支持横竖屏独立调节 Dock 图标间距偏移，以及分隔符的显示开关、宽度、高度比例、垂直偏移与自定义颜色（拦截 `HotseatResizeHelper.updateAndGetHotseatParams` 与 `HotseatDividerView`）。
-- **页面指示器高度偏移**（`launcher_indicator_offset`）：支持横竖屏独立调节桌面翻页指示点（`OplusPageIndicator`）的垂直位移（`-300～300 dp`，正值下移、负值上移）；拦截 `OplusPageIndicator.setWindowInsets(Rect)` 调整 `bottomMargin`，并在竖屏视口适配时尊重自定义偏移，不强制重置回默认位置。
+- **页面指示器高度偏移**（`launcher_indicator_offset`）：支持横竖屏独立调节桌面翻页指示点（`OplusPageIndicator`）的垂直位移（`-300～300 dp`，正值下移、负值上移）；拦截 `OplusPageIndicator.x(DeviceProfile)` 统一调整 `bottomMargin`，并在竖屏视口适配时尊重自定义偏移，不强制重置回默认位置。
 
 ## 修复 17.5.5 竖屏仍保持 8×4（显示方向与模型边界）
 

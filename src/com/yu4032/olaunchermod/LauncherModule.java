@@ -951,41 +951,34 @@ public final class LauncherModule extends XposedModule {
         }
 
         try {
+            Class<?> deviceProfileClass = Class.forName(
+                    "com.android.launcher3.DeviceProfile", false, loader);
             Class<?> pageIndicatorClass = Class.forName(
                     "com.android.launcher.pageindicators.OplusPageIndicator", false, loader);
-            Method setWindowInsets = HookSymbols.method(pageIndicatorClass,
-                    "setWindowInsets", void.class, false, false, Rect.class);
-            hook(setWindowInsets).intercept(chain -> {
-                Object result = chain.proceed();
+            Method computeIndicatorBottom = HookSymbols.method(pageIndicatorClass,
+                    "x", int.class, true, true, deviceProfileClass);
+            hook(computeIndicatorBottom).intercept(chain -> {
+                int nativeBottom = (Integer) chain.proceed();
                 refresh();
                 IndicatorOffsetConfig offset = indicatorOffset;
-                if (offset.isDefault() || !(chain.getThisObject() instanceof View indicator)) {
-                    return result;
-                }
-                if (!(indicator.getLayoutParams() instanceof android.view.ViewGroup.MarginLayoutParams lp)) {
-                    return result;
-                }
+                if (offset.isDefault()) return nativeBottom;
+                Context context = launcherContext(loader);
+                if (context == null) return nativeBottom;
                 try {
-                    android.content.res.Configuration cfg =
-                            indicator.getResources().getConfiguration();
-                    boolean isPortrait =
-                            cfg.orientation == android.content.res.Configuration.ORIENTATION_PORTRAIT;
                     android.util.DisplayMetrics metrics =
-                            indicator.getResources().getDisplayMetrics();
-                    int indicatorH = lp.height > 0 ? lp.height : indicator.getHeight();
-                    int adjusted = offset.adjustBottomMargin(
-                            lp.bottomMargin, metrics.density, indicatorH,
+                            context.getResources().getDisplayMetrics();
+                    int[] axes = GridOrientation.current(context, 8, 4, 8, 4);
+                    boolean isPortrait = axes[0] == 4;
+                    return offset.adjustBottomMargin(
+                            nativeBottom, metrics.density, 0,
                             metrics.heightPixels, isPortrait);
-                    if (adjusted != lp.bottomMargin) {
-                        lp.bottomMargin = adjusted;
-                        indicator.setLayoutParams(lp);
-                    }
                 } catch (Throwable error) {
-                    log(Log.WARN, TAG, "page indicator offset apply failed: " + error);
+                    log(Log.WARN, TAG, "page indicator offset computation failed: " + error);
+                    return nativeBottom;
                 }
-                return result;
             });
-            log(Log.INFO, TAG, "page indicator vertical offset hook installed");
+            log(Log.INFO, TAG, "page indicator vertical offset hook installed ("
+                    + pageIndicatorClass.getName() + "#" + computeIndicatorBottom.getName() + ")");
         } catch (Throwable error) {
             log(Log.WARN, TAG, "page indicator vertical offset hook unavailable: " + error);
         }
