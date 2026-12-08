@@ -240,6 +240,7 @@ class MarginSettingsActivity : ComponentActivity() {
 private fun MarginPage(onBack: () -> Unit) {
     var draft by remember { mutableStateOf(WorkspaceMarginConfig.DEFAULT) }
     var dockDraft by remember { mutableStateOf(DockOffsetConfig.DEFAULT) }
+    var indicatorDraft by remember { mutableStateOf(IndicatorOffsetConfig.DEFAULT) }
     val currentOrientation = LocalConfiguration.current.orientation
     var portrait by rememberSaveable {
         mutableStateOf(currentOrientation == Configuration.ORIENTATION_PORTRAIT)
@@ -252,6 +253,7 @@ private fun MarginPage(onBack: () -> Unit) {
     var showLegacyConfirm by remember { mutableStateOf(false) }
     var editAxis by remember { mutableIntStateOf(-1) }
     var editDock by remember { mutableStateOf(false) }
+    var editIndicator by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val labels = listOf("水平距离偏移", "顶部距离偏移", "底部距离偏移")
     val details = listOf(
@@ -263,7 +265,8 @@ private fun MarginPage(onBack: () -> Unit) {
     LaunchedEffect(Unit) {
         val raw = RootBridge.readConfigChecked(RootBridge.MARGINS_FILE)
         val rawDock = RootBridge.readConfigChecked(RootBridge.DOCK_FILE)
-        if (raw == null || rawDock == null) {
+        val rawIndicator = RootBridge.readConfigChecked(RootBridge.INDICATOR_OFFSET_FILE)
+        if (raw == null || rawDock == null || rawIndicator == null) {
             status = "无法以 Root 读取现有配置，已禁止覆盖保存。请先授权后重开设置。"
             loaded = false
             return@LaunchedEffect
@@ -273,12 +276,15 @@ private fun MarginPage(onBack: () -> Unit) {
                 else WorkspaceMarginConfig.parse(raw)
             dockDraft = if (rawDock.isBlank()) DockOffsetConfig.DEFAULT
                 else DockOffsetConfig.parse(rawDock)
+            indicatorDraft = if (rawIndicator.isBlank()) IndicatorOffsetConfig.DEFAULT
+                else IndicatorOffsetConfig.parse(rawIndicator)
             initialLegacyAsymmetric = draft.isLegacyAsymmetric()
             status = if (draft.isLegacy()) "已载入旧版四边距；编辑后转为横竖屏独立设置。"
                 else "参数已读取。调节滑块不会立即改动桌面。"
         } catch (error: IllegalArgumentException) {
             draft = WorkspaceMarginConfig.DEFAULT
             dockDraft = DockOffsetConfig.DEFAULT
+            indicatorDraft = IndicatorOffsetConfig.DEFAULT
             status = "旧配置无效，未改动文件；需重新确认后保存。"
         }
         loaded = true
@@ -294,13 +300,19 @@ private fun MarginPage(onBack: () -> Unit) {
         dockDraft = dockDraft.with(portrait, limited)
         dirty = true
     }
+    fun updateIndicator(value: Int) {
+        val limited = value.coerceIn(-IndicatorOffsetConfig.LIMIT_DP, IndicatorOffsetConfig.LIMIT_DP)
+        indicatorDraft = indicatorDraft.with(portrait, limited)
+        dirty = true
+    }
     fun applyNow() {
         if (!loaded || saving) return
         saving = true
         val snapshot = draft
         val dockSnapshot = dockDraft
+        val indicatorSnapshot = indicatorDraft
         scope.launch {
-            val ok = RootBridge.saveLayoutAdjustments(snapshot, dockSnapshot)
+            val ok = RootBridge.saveLayoutAdjustments(snapshot, dockSnapshot, indicatorSnapshot)
             saving = false
             status = if (ok) "设置已保存，桌面将重新启动。" else "保存失败，请检查 Root 授权。"
             if (ok) {
@@ -392,18 +404,53 @@ private fun MarginPage(onBack: () -> Unit) {
                 }
             }
         }
+        val indicatorValue = indicatorDraft.get(portrait)
+        val indicatorDirection = when {
+            indicatorValue == 0 -> "当前：系统默认位置"
+            indicatorValue > 0 -> "当前：向下偏移 $indicatorValue dp（正值下移、负值上移）"
+            else -> "当前：向上偏移 ${-indicatorValue} dp（正值下移、负值上移）"
+        }
+        SettingsSurface("页面指示器高度偏移", "单位 dp · -300～300。独立调整桌面翻页指示点的垂直高度。") {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("垂直位移", fontWeight = FontWeight.SemiBold)
+                        Text(indicatorDirection, fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    TextButton(onClick = { editIndicator = true }) {
+                        Text("$indicatorValue dp", fontWeight = FontWeight.Bold)
+                    }
+                }
+                Slider(
+                    value = indicatorValue.toFloat(),
+                    onValueChange = { updateIndicator(it.roundToInt()) },
+                    valueRange = -IndicatorOffsetConfig.LIMIT_DP.toFloat()..IndicatorOffsetConfig.LIMIT_DP.toFloat()
+                )
+                Row(verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.End,
+                    modifier = Modifier.fillMaxWidth()) {
+                    TextButton(onClick = { updateIndicator(0) }) { Text("重置") }
+                    OutlinedButton(onClick = { updateIndicator(indicatorValue - 1) }) { Text("−") }
+                    Spacer(Modifier.width(8.dp))
+                    OutlinedButton(onClick = { updateIndicator(indicatorValue + 1) }) { Text("+") }
+                }
+            }
+        }
         SettingsSurface("重置与应用", "修改会先保留在本页面；保存时才写入配置并重启桌面。") {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(modifier = Modifier.weight(1f),
                     onClick = {
                         draft = draft.resetOrientation(portrait)
                         dockDraft = dockDraft.resetOrientation(portrait)
+                        indicatorDraft = indicatorDraft.resetOrientation(portrait)
                         dirty = true
                     }) { Text("重置当前方向") }
                 OutlinedButton(modifier = Modifier.weight(1f),
                     onClick = {
                         draft = WorkspaceMarginConfig.DEFAULT
                         dockDraft = DockOffsetConfig.DEFAULT
+                        indicatorDraft = IndicatorOffsetConfig.DEFAULT
                         dirty = true
                     }) { Text("全部恢复默认") }
             }
@@ -482,6 +529,36 @@ private fun MarginPage(onBack: () -> Unit) {
             },
             dismissButton = {
                 TextButton(onClick = { editDock = false }) { Text("取消") }
+            }
+        )
+    }
+    if (editIndicator) {
+        var valueText by remember(portrait) {
+            mutableStateOf(indicatorDraft.get(portrait).toString())
+        }
+        val parsed = valueText.toIntOrNull()
+        AlertDialog(
+            onDismissRequest = { editIndicator = false },
+            title = { Text("页面指示器高度偏移") },
+            text = {
+                OutlinedTextField(
+                    value = valueText, onValueChange = { valueText = it },
+                    label = { Text("输入 -300～300 dp（正数下移，负数上移）") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text),
+                    singleLine = true
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = parsed != null && parsed in -IndicatorOffsetConfig.LIMIT_DP..IndicatorOffsetConfig.LIMIT_DP,
+                    onClick = {
+                        updateIndicator(parsed!!)
+                        editIndicator = false
+                    }
+                ) { Text("确定") }
+            },
+            dismissButton = {
+                TextButton(onClick = { editIndicator = false }) { Text("取消") }
             }
         )
     }

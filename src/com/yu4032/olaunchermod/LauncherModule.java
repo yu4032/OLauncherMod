@@ -41,6 +41,7 @@ public final class LauncherModule extends XposedModule {
     private volatile boolean keepEmptySlots = true;
     private volatile WorkspaceMarginConfig workspaceMargins = WorkspaceMarginConfig.DEFAULT;
     private volatile DockOffsetConfig dockOffset = DockOffsetConfig.DEFAULT;
+    private volatile IndicatorOffsetConfig indicatorOffset = IndicatorOffsetConfig.DEFAULT;
     private volatile IndicatorActivityConfig indicatorActivity = IndicatorActivityConfig.DEFAULT;
     private volatile String lastMarginReport = "";
     private volatile String lastDockReport = "";
@@ -121,6 +122,21 @@ public final class LauncherModule extends XposedModule {
                 }
             } else if (dockResult.error() != null) {
                 log(Log.WARN, TAG, "dock offset read failed: " + dockResult.error());
+            }
+
+            ModuleConfigStore.ReadResult indicatorOffsetResult =
+                    store.readFirstLine(ModuleConfigStore.INDICATOR_OFFSET_FILE);
+            if (indicatorOffsetResult.line() != null) {
+                try {
+                    indicatorOffset = IndicatorOffsetConfig.parse(indicatorOffsetResult.line());
+                } catch (Exception error) {
+                    log(Log.ERROR, TAG, "invalid indicator offset, retaining native geometry: "
+                            + error);
+                    indicatorOffset = IndicatorOffsetConfig.DEFAULT;
+                }
+            } else if (indicatorOffsetResult.error() != null) {
+                log(Log.WARN, TAG, "indicator offset read failed: "
+                        + indicatorOffsetResult.error());
             }
 
             ModuleConfigStore.ReadResult gridResult =
@@ -706,7 +722,7 @@ public final class LauncherModule extends XposedModule {
                                     if (fit == null) return true;
                                 }
                                 int height = fit.height();
-                                if (indicatorHeight > 0) {
+                                if (indicatorHeight > 0 && indicatorOffset.get(true) == 0) {
                                     indicator.offsetTopAndBottom(fit.indicatorTop - indicator.getTop());
                                 }
                                 boolean measureAgain = false;
@@ -932,6 +948,46 @@ public final class LauncherModule extends XposedModule {
             log(Log.INFO, TAG, "taskbar window height guard installed");
         } catch (Throwable error) {
             log(Log.WARN, TAG, "taskbar window height guard unavailable: " + error);
+        }
+
+        try {
+            Class<?> pageIndicatorClass = Class.forName(
+                    "com.android.launcher.pageindicators.OplusPageIndicator", false, loader);
+            Method setWindowInsets = HookSymbols.method(pageIndicatorClass,
+                    "setWindowInsets", void.class, false, false, Rect.class);
+            hook(setWindowInsets).intercept(chain -> {
+                Object result = chain.proceed();
+                refresh();
+                IndicatorOffsetConfig offset = indicatorOffset;
+                if (offset.isDefault() || !(chain.getThisObject() instanceof View indicator)) {
+                    return result;
+                }
+                if (!(indicator.getLayoutParams() instanceof android.view.ViewGroup.MarginLayoutParams lp)) {
+                    return result;
+                }
+                try {
+                    android.content.res.Configuration cfg =
+                            indicator.getResources().getConfiguration();
+                    boolean isPortrait =
+                            cfg.orientation == android.content.res.Configuration.ORIENTATION_PORTRAIT;
+                    android.util.DisplayMetrics metrics =
+                            indicator.getResources().getDisplayMetrics();
+                    int indicatorH = lp.height > 0 ? lp.height : indicator.getHeight();
+                    int adjusted = offset.adjustBottomMargin(
+                            lp.bottomMargin, metrics.density, indicatorH,
+                            metrics.heightPixels, isPortrait);
+                    if (adjusted != lp.bottomMargin) {
+                        lp.bottomMargin = adjusted;
+                        indicator.setLayoutParams(lp);
+                    }
+                } catch (Throwable error) {
+                    log(Log.WARN, TAG, "page indicator offset apply failed: " + error);
+                }
+                return result;
+            });
+            log(Log.INFO, TAG, "page indicator vertical offset hook installed");
+        } catch (Throwable error) {
+            log(Log.WARN, TAG, "page indicator vertical offset hook unavailable: " + error);
         }
     }
 

@@ -14,6 +14,7 @@ internal object RootBridge {
     const val MARGINS_FILE = ModuleConfigStore.MARGINS_FILE
     const val DOCK_GEOMETRY_FILE = DockGeometry.FILE_NAME
     const val DOCK_FILE = ModuleConfigStore.DOCK_FILE
+    const val INDICATOR_OFFSET_FILE = ModuleConfigStore.INDICATOR_OFFSET_FILE
     private const val INDICATOR_FILE = ModuleConfigStore.INDICATOR_FILE
 
     data class Result(val ok: Boolean, val text: String)
@@ -292,15 +293,16 @@ internal object RootBridge {
     }
 
     suspend fun saveMargins(config: WorkspaceMarginConfig): Boolean =
-        saveLayoutAdjustments(config, null)
+        saveLayoutAdjustments(config, null, null)
 
     suspend fun saveLayoutAdjustments(
         margins: WorkspaceMarginConfig,
-        dockOffset: DockOffsetConfig?
+        dockOffset: DockOffsetConfig?,
+        indicatorOffset: IndicatorOffsetConfig? = null
     ): Boolean {
         val marginContent = margins.serialize()
         require(marginContent.matches(Regex("[-0-9 ]+")))
-        if (dockOffset == null) {
+        if (dockOffset == null && indicatorOffset == null) {
             return writeConfig(
                 MARGINS_FILE,
                 marginContent,
@@ -308,21 +310,35 @@ internal object RootBridge {
                 restartLauncher = true
             )
         }
-        val dockContent = dockOffset.serialize()
-        require(dockContent.matches(Regex("[-0-9 ]+")))
         val okMargins = writeConfig(
             MARGINS_FILE,
             marginContent,
             listOf("launcher_margin_status", "launcher_viewport_status"),
             restartLauncher = false
         )
-        val okDock = writeConfig(
-            DOCK_FILE,
-            dockContent,
-            listOf("launcher_dock_status", "launcher_viewport_status"),
-            restartLauncher = true
-        )
-        return okMargins && okDock
+        var okDock = true
+        if (dockOffset != null) {
+            val dockContent = dockOffset.serialize()
+            require(dockContent.matches(Regex("[-0-9 ]+")))
+            okDock = writeConfig(
+                DOCK_FILE,
+                dockContent,
+                listOf("launcher_dock_status", "launcher_viewport_status"),
+                restartLauncher = indicatorOffset == null
+            )
+        }
+        var okIndicator = true
+        if (indicatorOffset != null) {
+            val indicatorContent = indicatorOffset.serialize()
+            require(indicatorContent.matches(Regex("[-0-9 ]+")))
+            okIndicator = writeConfig(
+                INDICATOR_OFFSET_FILE,
+                indicatorContent,
+                listOf("launcher_viewport_status"),
+                restartLauncher = true
+            )
+        }
+        return okMargins && okDock && okIndicator
     }
 
     suspend fun readGestureBar(): GestureBarConfig? {
