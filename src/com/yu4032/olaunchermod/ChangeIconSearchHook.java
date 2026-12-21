@@ -78,21 +78,20 @@ final class ChangeIconSearchHook {
     static void install(XposedModule module, ClassLoader loader) {
         try {
             Class<?> fragClass = Class.forName(FRAGMENT_CLASS, false, loader);
-            Class<?> itemClass = HookSymbols.classByAnyName(loader, "h7c");
-            Field itemNameField = HookSymbols.field(itemClass, "a", String.class, false, false);
+            Method selectResultMethod = findSelectResultMethod(fragClass);
+            Class<?> itemClass = selectResultMethod.getParameterTypes()[0];
+            Field itemNameField = HookSymbols.field(itemClass, "a", String.class, false, true);
 
             Field panelViewField = HookSymbols.field(fragClass, "mPanelView", View.class, false, false);
             Field appInfoListField = fragClass.getDeclaredField("mAppInfoList");
             appInfoListField.setAccessible(true);
             Field currentPageField = HookSymbols.field(fragClass, "mCurrentPage", int.class, false, false);
-            Field staticPackItemsField = HookSymbols.field(fragClass, "c", ArrayList.class, true, false);
+            Field staticPackItemsField = HookSymbols.field(fragClass, "c", ArrayList.class, true, true);
             Field viewPagerField = fragClass.getDeclaredField("mViewPager2");
             viewPagerField.setAccessible(true);
 
             Method initViewMethod = HookSymbols.method(fragClass, "initView",
                     void.class, false, false, View.class);
-            Method selectResultMethod = HookSymbols.method(fragClass, "D",
-                    void.class, false, true, itemClass, Drawable.class);
             Method pageLoadMethod = HookSymbols.method(fragClass, "I",
                     void.class, false, false, int.class);
             Method onHideMethod = HookSymbols.method(fragClass, "onHide",
@@ -103,9 +102,9 @@ final class ChangeIconSearchHook {
 
             Method fallbackLoadPackItems = null;
             try {
-                Class<?> loaderClass = HookSymbols.classByAnyName(loader, "gqb");
+                Class<?> loaderClass = HookSymbols.classByAnyName(loader, "hub", "gqb");
                 fallbackLoadPackItems = HookSymbols.method(loaderClass, "b",
-                        ArrayList.class, true, false, Context.class, String.class);
+                        ArrayList.class, true, true, Context.class, String.class);
             } catch (Throwable ignored) {
                 // Static cache UxChangeIconPanelFragment.c still covers loaded tabs.
             }
@@ -161,10 +160,40 @@ final class ChangeIconSearchHook {
                 return chain.proceed();
             });
 
-            module.log(Log.INFO, TAG, "built-in change-icon search hook installed");
+            module.log(Log.INFO, TAG, "built-in change-icon search hook installed (item="
+                    + itemClass.getName() + ")");
         } catch (Throwable error) {
             module.log(Log.WARN, TAG, "built-in change-icon search hook unavailable: " + error);
         }
+    }
+
+    /**
+     * Resolves {@code UxChangeIconPanelFragment.D(<IconItem>, Drawable)} structurally so
+     * R8 renames of the obfuscated icon-item class (e.g. {@code h7c} in 17.5.5 -> {@code abc}
+     * in 17.6.4) do not break icon search.
+     */
+    private static Method findSelectResultMethod(Class<?> fragClass) throws NoSuchMethodException {
+        Method named = null;
+        Method unique = null;
+        int matches = 0;
+        for (Method m : fragClass.getDeclaredMethods()) {
+            if (m.isSynthetic() || m.getReturnType() != void.class) continue;
+            Class<?>[] p = m.getParameterTypes();
+            if (p.length == 2 && p[1] == Drawable.class && !p[0].isPrimitive()) {
+                matches++;
+                unique = m;
+                if ("D".equals(m.getName())) {
+                    named = m;
+                }
+            }
+        }
+        Method target = named != null ? named : (matches == 1 ? unique : null);
+        if (target == null) {
+            throw new NoSuchMethodException("No unique select-icon method (*, Drawable) in "
+                    + fragClass.getName() + " (matches=" + matches + ")");
+        }
+        target.setAccessible(true);
+        return target;
     }
 
     private static final class PanelController {

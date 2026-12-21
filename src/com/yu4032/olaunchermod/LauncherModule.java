@@ -36,6 +36,7 @@ public final class LauncherModule extends XposedModule {
     private static final String OPLUS_PREFS = "com.android.launcher_unique_shared_prefs";
 
     private volatile ModuleConfigStore configStore = ModuleConfigStore.defaults();
+    private volatile LauncherGridSymbols gridSymbols = LauncherGridSymbols.EMPTY;
     private volatile int requestedColumns;
     private volatile int requestedRows;
     private volatile boolean keepEmptySlots = true;
@@ -190,12 +191,12 @@ public final class LauncherModule extends XposedModule {
         if (prefs.getInt("layout_cellcount_x", -1) == requestedColumns
                 && prefs.getInt("layout_cellcount_y", -1) == requestedRows) return;
 
-        // 17.5.5 R8 moved LayoutSettingsHelper.saveLayoutInfo to zv5.o.
-        // Both symbol pairs were verified from the respective APK dex tables.
-        Class<?> helper = HookSymbols.classByAnyName(loader,
-                "zv5", "com.android.launcher.togglebar.LayoutSettingsHelper");
-        String saveName = "zv5".equals(helper.getName())
-                ? "o" : "saveLayoutInfo";
+        // Dynamically resolved from OplusInvariantDeviceProfile.injectPreInitGridExt DEX bytecode.
+        DexMethodScanner.MethodRef saveRef = gridSymbols.saveLayoutInfo;
+        Class<?> helper = saveRef != null
+                ? Class.forName(saveRef.ownerBinaryName(), false, loader)
+                : Class.forName("com.android.launcher.togglebar.LayoutSettingsHelper", false, loader);
+        String saveName = saveRef != null ? saveRef.name() : "saveLayoutInfo";
         Method save = HookSymbols.method(helper, saveName,
                 void.class, true, false, Context.class, int.class, int.class);
         save.invoke(null, context, requestedColumns, requestedRows);
@@ -984,6 +985,86 @@ public final class LauncherModule extends XposedModule {
         }
     }
 
+    private void installInspirationClockCenterHook(ClassLoader loader) {
+        try {
+            Class<?> clockClass = Class.forName(
+                    "com.android.launcher3.inspirationclock.InspirationClock", false, loader);
+            Class<?> controllerClass = Class.forName(
+                    "com.android.launcher3.inspirationclock.InspirationClockController", false, loader);
+            Method getCellLayoutBundle = HookSymbols.method(controllerClass,
+                    "getCellLayoutBundle", android.os.Bundle.class, false, false,
+                    int.class, int.class, int.class, Rect.class);
+            Method setUnlockParams = HookSymbols.method(controllerClass,
+                    "setUnlockParams", void.class, false, false);
+            java.lang.reflect.Field clockViewRefField = controllerClass.getDeclaredField("clockViewRef");
+            clockViewRefField.setAccessible(true);
+            Method getClockController = HookSymbols.method(clockClass,
+                    "getClockController", controllerClass, false, false);
+            Method onMeasure = HookSymbols.method(clockClass,
+                    "onMeasure", void.class, false, false, int.class, int.class);
+
+            final java.util.Map<View, int[]> lastMeasured =
+                    java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+
+            hook(getCellLayoutBundle).intercept(chain -> {
+                refresh();
+                if (workspaceMargins.isDefault()) return chain.proceed();
+                try {
+                    Object refObj = clockViewRefField.get(chain.getThisObject());
+                    View clockView = refObj instanceof java.lang.ref.WeakReference<?> ref
+                            && ref.get() instanceof View v ? v : null;
+                    Rect pad = chain.getArg(3) instanceof Rect r ? r : null;
+                    if (clockView != null && pad != null) {
+                        int measuredW = clockView.getMeasuredWidth() > 0
+                                ? clockView.getMeasuredWidth() : clockView.getWidth();
+                        int measuredH = clockView.getMeasuredHeight() > 0
+                                ? clockView.getMeasuredHeight() : clockView.getHeight();
+                        int actualW = measuredW - pad.left - pad.right;
+                        int actualH = measuredH - pad.top - pad.top;
+                        if (actualW > 0 && actualH > 0) {
+                            Object[] args = chain.getArgs().toArray();
+                            args[0] = actualW;
+                            args[1] = actualH;
+                            return chain.proceed(args);
+                        }
+                    }
+                } catch (Throwable error) {
+                    log(Log.WARN, TAG, "InspirationClock width sync failed: " + error);
+                }
+                return chain.proceed();
+            });
+
+            hook(onMeasure).intercept(chain -> {
+                Object result = chain.proceed();
+                refresh();
+                if (workspaceMargins.isDefault() || !(chain.getThisObject() instanceof View clockView)) {
+                    return result;
+                }
+                int w = clockView.getMeasuredWidth();
+                int h = clockView.getMeasuredHeight();
+                if (w <= 0 || h <= 0) return result;
+                int[] prev = lastMeasured.get(clockView);
+                if (prev != null && prev[0] == w && prev[1] == h) return result;
+                lastMeasured.put(clockView, new int[]{w, h});
+                clockView.post(() -> {
+                    try {
+                        Object ctrl = getClockController.invoke(clockView);
+                        if (ctrl != null) {
+                            setUnlockParams.invoke(ctrl);
+                        }
+                    } catch (Throwable error) {
+                        log(Log.WARN, TAG, "InspirationClock setUnlockParams resync failed: " + error);
+                    }
+                });
+                return result;
+            });
+
+            log(Log.INFO, TAG, "InspirationClock horizontal centering hook installed");
+        } catch (Throwable error) {
+            log(Log.WARN, TAG, "InspirationClock horizontal centering hook unavailable: " + error);
+        }
+    }
+
     private void syncWorkspaceOccupancy(Object cell, ClassLoader loader,
             String stage) {
         if (requestedColumns <= 0 || requestedRows <= 0
@@ -1065,6 +1146,19 @@ public final class LauncherModule extends XposedModule {
         configStore = ModuleConfigStore.forApplicationInfo(
                 appInfo != null ? appInfo.deviceProtectedDataDir : null,
                 appInfo != null ? appInfo.dataDir : null);
+        try {
+            gridSymbols = LauncherGridSymbols.resolve(appInfo != null ? appInfo.sourceDir : null);
+            log(Log.INFO, TAG, "dynamic grid symbols resolved: save="
+                    + (gridSymbols.saveLayoutInfo != null ? gridSymbols.saveLayoutInfo.ownerBinaryName() + "#" + gridSymbols.saveLayoutInfo.name() : "none")
+                    + " nativeGrid="
+                    + (gridSymbols.readNativeGrid != null ? gridSymbols.readNativeGrid.ownerBinaryName() + "#" + gridSymbols.readNativeGrid.name() : "none")
+                    + " rotation=" + gridSymbols.rotationHelperClass
+                    + " loaderBounds="
+                    + (gridSymbols.loaderBoundsMethod != null ? gridSymbols.loaderBoundsMethod.ownerBinaryName() + "#" + gridSymbols.loaderBoundsMethod.name() : "none"));
+        } catch (Throwable error) {
+            gridSymbols = LauncherGridSymbols.EMPTY;
+            log(Log.WARN, TAG, "dynamic grid symbol scan failed: " + error);
+        }
         refresh();
         // Diagnostics only: each hook below resolves and fails independently.
         // The previous global early-return disabled a working workspace grid.
@@ -1133,14 +1227,16 @@ public final class LauncherModule extends XposedModule {
                             log(Log.ERROR, TAG, "IDP axes mismatch after init: "
                                     + x + "x" + y + " expected " + target[0] + "x" + target[1]);
                         }
-                        Class<?> config = HookSymbols.classByAnyName(loader,
-                                "wjb", "com.android.launcher.c6");
-                        boolean newConfig = "wjb".equals(config.getName());
+                        DexMethodScanner.FieldRef colsRef = gridSymbols.nativeGridColsField;
+                        DexMethodScanner.FieldRef rowsRef = gridSymbols.nativeGridRowsField;
+                        Class<?> config = colsRef != null
+                                ? Class.forName(colsRef.ownerBinaryName(), false, loader)
+                                : Class.forName("com.android.launcher.c6", false, loader);
                         java.lang.reflect.Field xField = HookSymbols.field(
-                                config, newConfig ? "h" : "f1273g",
+                                config, colsRef != null ? colsRef.name() : "f1273g",
                                 int.class, true, false);
                         java.lang.reflect.Field yField = HookSymbols.field(
-                                config, newConfig ? "i" : "h",
+                                config, rowsRef != null ? rowsRef.name() : "h",
                                 int.class, true, false);
                         xField.setInt(null, x);
                         yField.setInt(null, y);
@@ -1166,14 +1262,16 @@ public final class LauncherModule extends XposedModule {
         // PERMANENTLY deletes their database records. Keep the cache and both
         // orientation-specific accessors on the same configured dimensions.
         try {
-            Class<?> rotation = HookSymbols.classByAnyName(loader, "uh9", "p5.c");
+            Class<?> rotation = gridSymbols.rotationHelperClass != null
+                    ? Class.forName(gridSymbols.rotationHelperClass, false, loader)
+                    : Class.forName("p5.c", false, loader);
             Class<?> pair = Class.forName("kotlin.Pair", false, loader);
             java.lang.reflect.Constructor<?> pairCtor = pair.getConstructor(
                     Object.class, Object.class);
             java.lang.reflect.Field landscapeCache = HookSymbols.field(
                     rotation, "a", pair, true, true);
             Method dimensions = HookSymbols.method(rotation, "a", pair,
-                    true, false, int.class);
+                    true, true, int.class);
             log(Log.INFO, TAG, "resolved rotation symbol: " + dimensions);
             hook(dimensions).intercept(chain -> {
                 refresh();
@@ -1329,11 +1427,12 @@ public final class LauncherModule extends XposedModule {
         // Its result also feeds RotationLayoutUtils, so keeping it in sync
         // prevents a later orientation pass from restoring the stock 6-column grid.
         try {
-            Class<?> gridConfig = HookSymbols.classByAnyName(loader,
-                    "wjb", "com.android.launcher.c6");
-            // b(Context) and c(Context) both return int[]. A signature-only
-            // fallback is ambiguous, so this entry must retain a known name.
-            Method read = HookSymbols.method(gridConfig, "b", int[].class,
+            DexMethodScanner.MethodRef readRef = gridSymbols.readNativeGrid;
+            Class<?> gridConfig = readRef != null
+                    ? Class.forName(readRef.ownerBinaryName(), false, loader)
+                    : Class.forName("com.android.launcher.c6", false, loader);
+            Method read = HookSymbols.method(gridConfig,
+                    readRef != null ? readRef.name() : "b", int[].class,
                     true, false, Context.class);
             hook(read).intercept(chain -> {
                 Object result = chain.proceed();
@@ -1477,13 +1576,15 @@ public final class LauncherModule extends XposedModule {
         // This helper also serves callers that operate in display coordinates.
         // Report the canonical grid only while validating saved workspace cells.
         try {
-            Class<?> helperClass = HookSymbols.classByAnyName(loader,
-                    "yn9", "j5.i");
+            DexMethodScanner.MethodRef boundsRef = gridSymbols.loaderBoundsMethod;
+            Class<?> helperClass = boundsRef != null
+                    ? Class.forName(boundsRef.ownerBinaryName(), false, loader)
+                    : Class.forName("j5.i", false, loader);
             Class<?> pairClass = Class.forName("kotlin.Pair", false, loader);
             Constructor<?> pairConstructor = pairClass.getConstructor(
                     Object.class, Object.class);
             Method effective = HookSymbols.method(helperClass,
-                    "yn9".equals(helperClass.getName()) ? "v" : "I",
+                    boundsRef != null ? boundsRef.name() : "I",
                     pairClass, false, false, pairClass);
             log(Log.INFO, TAG, "resolved model loader boundary symbol: " + effective);
             hook(effective).intercept(chain -> {
@@ -1564,6 +1665,13 @@ public final class LauncherModule extends XposedModule {
         } catch (Throwable error) {
             log(Log.ERROR, TAG, "workspace padding customization hook failed: " + error);
         }
+
+        // InspirationClockController computes unlockViewWidth/Height from
+        // DeviceProfile.mCellLayoutParam's native cell size rather than the
+        // measured InspirationClock view size. When custom workspace margins
+        // widen or narrow the grid, sync the clock plugin to the actual
+        // measured container dimensions so clock digits stay centered.
+        installInspirationClockCenterHook(loader);
 
         // ColorOS 17.5.5 computes bottomMargin for both OplusHotseat
         // (via DeviceProfile.mHotseatParam.j() -> e(b)) and in-app Taskbar
