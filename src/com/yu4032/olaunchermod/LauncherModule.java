@@ -881,12 +881,41 @@ public final class LauncherModule extends XposedModule {
     }
 
     private void installDockOffsetHook(ClassLoader loader) {
+        java.lang.reflect.Field dpConfigField = null;
+        java.lang.reflect.Field configResField = null;
+        java.lang.reflect.Field configMetricsField = null;
+        try {
+            Class<?> deviceProfile = Class.forName(
+                    "com.android.launcher3.DeviceProfile", false, loader);
+            dpConfigField = deviceProfile.getDeclaredField("mConfig");
+            dpConfigField.setAccessible(true);
+            Class<?> configClass = dpConfigField.getType();
+            configResField = HookSymbols.field(
+                    configClass, "E", android.content.res.Resources.class, false, true);
+            configMetricsField = HookSymbols.field(
+                    configClass, "F", android.util.DisplayMetrics.class, false, true);
+        } catch (Throwable error) {
+            log(Log.WARN, TAG, "DeviceProfile.mConfig reflection unavailable: " + error);
+        }
+        final java.lang.reflect.Field fDpConfig = dpConfigField;
+        final java.lang.reflect.Field fConfigRes = configResField;
+        final java.lang.reflect.Field fConfigMetrics = configMetricsField;
+
         try {
             Class<?> deviceProfile = Class.forName(
                     "com.android.launcher3.DeviceProfile", false, loader);
             java.lang.reflect.Field hotseatParamField =
                     deviceProfile.getDeclaredField("mHotseatParam");
             Class<?> hotseatParamClass = hotseatParamField.getType();
+            java.lang.reflect.Field paramConfigField = null;
+            if (fDpConfig != null && hotseatParamClass.getSuperclass() != null) {
+                try {
+                    paramConfigField = HookSymbols.field(
+                            hotseatParamClass.getSuperclass(), "a",
+                            fDpConfig.getType(), false, true);
+                } catch (Throwable ignored) {}
+            }
+            final java.lang.reflect.Field fParamConfig = paramConfigField;
             Method computeBottomMargin = HookSymbols.method(hotseatParamClass, "e",
                     int.class, false, true, boolean.class);
             hook(computeBottomMargin).intercept(chain -> {
@@ -894,17 +923,35 @@ public final class LauncherModule extends XposedModule {
                 refresh();
                 DockOffsetConfig offset = dockOffset;
                 if (offset.isDefault()) return nativeBottom;
-                Context context = launcherContext(loader);
-                if (context == null) return nativeBottom;
                 try {
-                    android.util.DisplayMetrics metrics =
-                            context.getResources().getDisplayMetrics();
-                    int[] axes = GridOrientation.current(context, 8, 4, 8, 4);
-                    boolean isPortrait = axes[0] == 4;
+                    android.util.DisplayMetrics metrics = null;
+                    Boolean isPortraitObj = null;
+                    if (fParamConfig != null && fConfigRes != null && fConfigMetrics != null) {
+                        Object cfg = fParamConfig.get(chain.getThisObject());
+                        if (cfg != null) {
+                            android.content.res.Resources res =
+                                    (android.content.res.Resources) fConfigRes.get(cfg);
+                            metrics = (android.util.DisplayMetrics) fConfigMetrics.get(cfg);
+                            if (res != null) {
+                                isPortraitObj = res.getConfiguration().orientation
+                                        == android.content.res.Configuration.ORIENTATION_PORTRAIT;
+                            }
+                        }
+                    }
+                    Context context = launcherContext(loader);
+                    if (metrics == null || isPortraitObj == null) {
+                        if (context == null) return nativeBottom;
+                        metrics = context.getResources().getDisplayMetrics();
+                        int[] axes = GridOrientation.current(context, 8, 4, 8, 4);
+                        isPortraitObj = axes[0] == 4;
+                    }
+                    boolean isPortrait = isPortraitObj;
                     int adjusted = offset.adjustBottomMargin(
                             nativeBottom, metrics.density, 0,
                             metrics.heightPixels, isPortrait);
-                    recordDockState(context, offset, nativeBottom, adjusted, isPortrait);
+                    if (context != null) {
+                        recordDockState(context, offset, nativeBottom, adjusted, isPortrait);
+                    }
                     return adjusted;
                 } catch (Throwable error) {
                     log(Log.ERROR, TAG, "dock offset computation failed: " + error);
@@ -934,8 +981,14 @@ public final class LauncherModule extends XposedModule {
                 try {
                     android.util.DisplayMetrics metrics =
                             context.getResources().getDisplayMetrics();
-                    int[] axes = GridOrientation.current(context, 8, 4, 8, 4);
-                    boolean isPortrait = axes[0] == 4;
+                    boolean isPortrait;
+                    if (argCtx != null) {
+                        isPortrait = argCtx.getResources().getConfiguration().orientation
+                                == android.content.res.Configuration.ORIENTATION_PORTRAIT;
+                    } else {
+                        int[] axes = GridOrientation.current(context, 8, 4, 8, 4);
+                        isPortrait = axes[0] == 4;
+                    }
                     int offsetDp = offset.get(isPortrait);
                     if (offsetDp < 0) {
                         int extraPx = Math.round(-offsetDp * metrics.density);
@@ -963,16 +1016,32 @@ public final class LauncherModule extends XposedModule {
                 refresh();
                 IndicatorOffsetConfig offset = indicatorOffset;
                 if (offset.isDefault()) return nativeBottom;
-                Context context = launcherContext(loader);
-                if (context == null) return nativeBottom;
                 try {
-                    android.util.DisplayMetrics metrics =
-                            context.getResources().getDisplayMetrics();
-                    int[] axes = GridOrientation.current(context, 8, 4, 8, 4);
-                    boolean isPortrait = axes[0] == 4;
+                    android.util.DisplayMetrics metrics = null;
+                    Boolean isPortraitObj = null;
+                    Object dpArg = !chain.getArgs().isEmpty() ? chain.getArgs().get(0) : null;
+                    if (dpArg != null && fDpConfig != null && fConfigRes != null && fConfigMetrics != null) {
+                        Object cfg = fDpConfig.get(dpArg);
+                        if (cfg != null) {
+                            android.content.res.Resources res =
+                                    (android.content.res.Resources) fConfigRes.get(cfg);
+                            metrics = (android.util.DisplayMetrics) fConfigMetrics.get(cfg);
+                            if (res != null) {
+                                isPortraitObj = res.getConfiguration().orientation
+                                        == android.content.res.Configuration.ORIENTATION_PORTRAIT;
+                            }
+                        }
+                    }
+                    if (metrics == null || isPortraitObj == null) {
+                        Context context = launcherContext(loader);
+                        if (context == null) return nativeBottom;
+                        metrics = context.getResources().getDisplayMetrics();
+                        int[] axes = GridOrientation.current(context, 8, 4, 8, 4);
+                        isPortraitObj = axes[0] == 4;
+                    }
                     return offset.adjustBottomMargin(
                             nativeBottom, metrics.density, 0,
-                            metrics.heightPixels, isPortrait);
+                            metrics.heightPixels, isPortraitObj);
                 } catch (Throwable error) {
                     log(Log.WARN, TAG, "page indicator offset computation failed: " + error);
                     return nativeBottom;
