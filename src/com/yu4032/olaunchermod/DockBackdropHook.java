@@ -107,28 +107,34 @@ final class DockBackdropHook {
     /**
      * Expand OplusHotseat's own container box (LayoutParams.height, bottomMargin,
      * and vertical padding) symmetrically around mShortcutsAndWidgets when custom
-     * height exceeds native height. Icons stay at their exact native screen
-     * coordinates, while the expanded backdrop fits completely inside OplusHotseat's
-     * own View/RenderNode bounds — eliminating clipping across startup, rotation,
-     * lockscreen unlock, and any future animation without per-scene patches.
+     * height exceeds native height. Tracks the real dynamic {@code lp.height}
+     * (including portrait shrinking by {@code HotseatResizeHelper}) rather than
+     * forcing {@code getSpecialHotseatHeight()}, so Home Dock and in-app Taskbar
+     * match in both height and position across portrait and landscape.
      */
     private void installHotseatContainerExpansion(Class<?> hotseat) {
         try {
-            Method setWindowInsets = HookSymbols.method(
-                    hotseat, "setWindowInsets", void.class, false, false, Rect.class);
+            Method setLayoutParams = HookSymbols.method(
+                    View.class, "setLayoutParams", void.class, false, false, ViewGroup.LayoutParams.class);
             Method onMeasure = HookSymbols.method(
                     hotseat, "onMeasure", void.class, false, false, int.class, int.class);
-            Method getSpecialHeight = HookSymbols.method(
-                    hotseat, "getSpecialHotseatHeight", int.class, false, false);
             Method setMeasuredDimension = View.class.getDeclaredMethod(
                     "setMeasuredDimension", int.class, int.class);
             setMeasuredDimension.setAccessible(true);
 
-            module.hook(setWindowInsets).intercept(chain -> {
-                Object result = chain.proceed();
-                if (!(chain.getThisObject() instanceof View host)) return result;
-                syncHotseatContainer(host, getSpecialHeight, geometrySource.get());
-                return result;
+            final ThreadLocal<Boolean> inSync = new ThreadLocal<>();
+            module.hook(setLayoutParams).intercept(chain -> {
+                Object self = chain.getThisObject();
+                if (hotseat.isInstance(self) && !Boolean.TRUE.equals(inSync.get())
+                        && chain.getArg(0) instanceof FrameLayout.LayoutParams lp) {
+                    inSync.set(Boolean.TRUE);
+                    try {
+                        syncHotseatLayoutParams((View) self, lp, geometrySource.get());
+                    } finally {
+                        inSync.remove();
+                    }
+                }
+                return chain.proceed();
             });
 
             module.hook(onMeasure).intercept(chain -> {
@@ -149,7 +155,7 @@ final class DockBackdropHook {
                 }
                 try {
                     setMeasuredDimension.invoke(
-                            host, host.getMeasuredWidth(), box.nativeHeight() + box.extraTotal());
+                            host, host.getMeasuredWidth(), box.expandedHeight());
                 } catch (Throwable error) {
                     module.log(Log.WARN, TAG, "Hotseat setMeasuredDimension failed: " + error);
                 }
@@ -162,11 +168,19 @@ final class DockBackdropHook {
         }
     }
 
-    private void syncHotseatContainer(View host, Method getSpecialHeight, DockGeometry geometry) {
-        if (!(host.getLayoutParams() instanceof FrameLayout.LayoutParams lp)) return;
+    private void syncHotseatLayoutParams(
+            View host, FrameLayout.LayoutParams lp, DockGeometry geometry) {
         try {
-            int nativeH = (Integer) getSpecialHeight.invoke(host);
-            if (nativeH <= 0) return;
+            ExpandedBox prev = expandedBoxes.get(host);
+            int nativeH = (prev != null && lp.height == prev.expandedHeight())
+                    ? prev.nativeHeight() : lp.height;
+            if (nativeH <= 0) {
+                expandedBoxes.remove(host);
+                return;
+            }
+            int nativeBottomMargin = (prev != null && lp.bottomMargin == prev.expandedBottomMargin())
+                    ? prev.nativeBottomMargin() : Math.max(0, lp.bottomMargin);
+
             Configuration config = host.getResources().getConfiguration();
             boolean portrait = config.orientation == Configuration.ORIENTATION_PORTRAIT;
             int heightOffsetDp = geometry.enabled() ? geometry.height(portrait) : 0;
@@ -175,18 +189,20 @@ final class DockBackdropHook {
                 int screenH = host.getResources().getDisplayMetrics().heightPixels;
                 int extraPx = Math.min(Math.max(0, screenH - nativeH),
                         Math.round(heightOffsetDp * density));
-                int nativeBottomMargin = Math.max(0, lp.bottomMargin);
                 int extraBottom = Math.min(nativeBottomMargin, extraPx / 2);
                 int extraTop = extraPx - extraBottom;
-                lp.height = nativeH + extraTop + extraBottom;
-                lp.bottomMargin = nativeBottomMargin - extraBottom;
+                int expandedH = nativeH + extraTop + extraBottom;
+                int expandedBottom = nativeBottomMargin - extraBottom;
+                lp.height = expandedH;
+                lp.bottomMargin = expandedBottom;
                 host.setPadding(host.getPaddingLeft(), extraTop, host.getPaddingRight(), extraBottom);
-                host.setLayoutParams(lp);
-                expandedBoxes.put(host, new ExpandedBox(nativeH, extraTop, extraBottom));
-            } else if (expandedBoxes.remove(host) != null) {
+                expandedBoxes.put(host, new ExpandedBox(
+                        nativeH, extraTop, extraBottom, expandedH, nativeBottomMargin, expandedBottom));
+            } else if (prev != null) {
+                expandedBoxes.remove(host);
                 lp.height = nativeH;
+                lp.bottomMargin = nativeBottomMargin;
                 host.setPadding(host.getPaddingLeft(), 0, host.getPaddingRight(), 0);
-                host.setLayoutParams(lp);
             }
         } catch (Throwable error) {
             module.log(Log.WARN, TAG, "Hotseat container sync failed: " + error);
@@ -513,7 +529,13 @@ final class DockBackdropHook {
         return restore;
     }
 
-    private record ExpandedBox(int nativeHeight, int extraTop, int extraBottom) {
+    private record ExpandedBox(
+            int nativeHeight,
+            int extraTop,
+            int extraBottom,
+            int expandedHeight,
+            int nativeBottomMargin,
+            int expandedBottomMargin) {
         int extraTotal() { return extraTop + extraBottom; }
     }
 
