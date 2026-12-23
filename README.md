@@ -1,6 +1,6 @@
 # OLauncherMod
 
-面向 ColorOS 17 Launcher 的 LSPosed（API 102）桌面网格与自由布局模块，主要面向使用16:10屏幕的移植包设计。
+面向 ColorOS 17 平板的 LSPosed（API 102）桌面网格与自由布局模块，主要面向使用16:10屏幕的移植包设计。
 
 
 ## 功能
