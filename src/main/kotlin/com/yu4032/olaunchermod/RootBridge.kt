@@ -282,6 +282,10 @@ internal object RootBridge {
             """.trimIndent()).ok
         }
 
+    suspend fun saveFolderLayout(config: FolderLayoutConfig): Boolean {
+        return writeConfig(ModuleConfigStore.FOLDER_LAYOUT_FILE, config.serialize(), restartLauncher = true)
+    }
+
     suspend fun saveGrid(columns: Int, rows: Int, keepEmpty: Boolean): Boolean {
         require(columns in 4..8 && rows in 3..8)
         val content = "$columns $rows ${if (keepEmpty) 1 else 0}"

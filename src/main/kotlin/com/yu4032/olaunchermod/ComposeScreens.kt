@@ -124,6 +124,10 @@ private fun GridPage(
     var columns by rememberSaveable { mutableStateOf("8") }
     var rows by rememberSaveable { mutableStateOf("4") }
     var keepEmpty by rememberSaveable { mutableStateOf(true) }
+    var folderEnabled by rememberSaveable { mutableStateOf(false) }
+    var folderColumns by rememberSaveable { mutableStateOf("0") }
+    var folderEdgeDp by rememberSaveable { mutableStateOf("16") }
+    var folderMessage by remember { mutableStateOf("") }
     var message by remember { mutableStateOf("读取桌面设置…") }
     var diagnostics by remember { mutableStateOf("") }
     var saving by remember { mutableStateOf(false) }
@@ -139,6 +143,10 @@ private fun GridPage(
         } else {
             message = "尚无自定义网格配置，显示推荐值"
         }
+        val folder = FolderLayoutConfig.fromConfig(RootBridge.readConfig(ModuleConfigStore.FOLDER_LAYOUT_FILE))
+        folderEnabled = folder.enabled()
+        folderColumns = folder.columns().toString()
+        folderEdgeDp = folder.edgeDp().toString()
         diagnostics = RootBridge.status()
     }
     PageFrame("OLauncherMod", "ColorOS 17.5.5 · 自定义桌面网格与工作区布局") {
@@ -188,6 +196,40 @@ private fun GridPage(
                 }
             ) { Text(if (saving) "正在保存…" else "应用网格并重启桌面") }
             Text(message, style = MaterialTheme.typography.bodySmall)
+        }
+
+        SettingsSurface("文件夹布局", "默认关闭以保留原生布局；启用后设置文件夹列数与安全边距。") {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("启用自定义文件夹布局", fontWeight = FontWeight.Medium)
+                    Text("自动识别桌面布局接口；不兼容时保留原生布局", style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                Switch(checked = folderEnabled, onCheckedChange = { folderEnabled = it })
+            }
+            OutlinedTextField(value = folderColumns, onValueChange = { folderColumns = it.filter(Char::isDigit).take(1) },
+                label = { Text("目标列数（0 跟随系统，1–8 自定义）") }, singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(value = folderEdgeDp, onValueChange = { folderEdgeDp = it.filter(Char::isDigit).take(2) },
+                label = { Text("安全边距（dp）") }, singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.fillMaxWidth())
+            Text("安全边距 0–64 dp，默认 16 dp。空间不足时自动减少列数或分页。", style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Button(enabled = !saving, modifier = Modifier.fillMaxWidth(), onClick = {
+                val cols = folderColumns.toIntOrNull()
+                val edge = folderEdgeDp.toIntOrNull()
+                if (cols == null || cols !in 0..8 || edge == null || edge !in 0..64) {
+                    folderMessage = "参数无效：列数 0–8，安全边距 0–64 dp"
+                } else {
+                    saving = true
+                    scope.launch {
+                        val ok = RootBridge.saveFolderLayout(FolderLayoutConfig(folderEnabled, cols, edge))
+                        saving = false
+                        folderMessage = if (ok) "已保存，桌面重启后生效。" else "保存失败，检查 Root 授权。"
+                    }
+                }
+            }) { Text(if (saving) "正在保存…" else "保存文件夹布局") }
+            if (folderMessage.isNotBlank()) Text(folderMessage, style = MaterialTheme.typography.bodySmall)
         }
 
         SettingsSurface("工作区与 Dock 位置", "横屏、竖屏分别调整工作区边距及 Dock 栏垂直位移，支持滑块、精确输入及重置。") {

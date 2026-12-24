@@ -1235,6 +1235,7 @@ public final class LauncherModule extends XposedModule {
         installIndicatorActivityHook(loader);
         IconReplacementHooks.install(this, loader, configStore);
         ChangeIconSearchHook.install(this, loader);
+        FolderLayoutHooks.install(this, loader, configStore, appInfo != null ? appInfo.sourceDir : null);
         GestureBarHooks.installLauncher(this, loader, configStore);
 
         try {

@@ -9,6 +9,8 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Enumeration;
 import java.util.List;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
@@ -41,8 +43,13 @@ final class DexMethodScanner {
 
     record FieldRef(String ownerBinaryName, String name, String typeDescriptor) {}
 
-    record ScanResult(List<MethodRef> calls, List<FieldRef> staticFieldWrites) {
-        static final ScanResult EMPTY = new ScanResult(List.of(), List.of());
+    // Only proven straight-line producers. A null receiver denotes an unknown root.
+    record Value(FieldRef field, MethodRef getter, Value receiver) {}
+    record CallSite(MethodRef method, Value first, Value second) {}
+
+    record ScanResult(List<MethodRef> calls, List<FieldRef> staticFieldWrites,
+            List<CallSite> twoArgumentCalls) {
+        static final ScanResult EMPTY = new ScanResult(List.of(), List.of(), List.of());
     }
 
     private DexMethodScanner() {}
@@ -169,6 +176,9 @@ final class DexMethodScanner {
 
         List<MethodRef> calls = new ArrayList<>();
         List<FieldRef> staticWrites = new ArrayList<>();
+        List<CallSite> twoArgumentCalls = new ArrayList<>();
+        Map<Integer, Value> values = new HashMap<>();
+        Value pending = null;
         int pc = 0;
         while (pc < insnsSize) {
             int unit = code[pc] & 0xFFFF;
@@ -190,23 +200,45 @@ final class DexMethodScanner {
                 continue;
             }
 
-            if (op == 0x67 || op == 0x68 || op == 0x69 || op == 0x6A
-                    || op == 0x6B || op == 0x6C || op == 0x6D) {
-                // sput* (21c): field_idx in code[pc + 1]
-                int fieldIdx = code[pc + 1] & 0xFFFF;
-                staticWrites.add(dex.readFieldRef(fieldIdx));
+            if (op == 0x0A || op == 0x0C) {
+                values.put(unit >>> 8, pending);
+            } else if (op == 0x01 || op == 0x07) {
+                values.put((unit >>> 8) & 15, values.get(unit >>> 12));
+            } else if (op == 0x02 || op == 0x08) {
+                values.put(unit >>> 8, values.get(code[pc + 1] & 0xffff));
+            } else if (op == 0x03 || op == 0x09) {
+                values.put(code[pc + 1] & 0xffff, values.get(code[pc + 2] & 0xffff));
+            } else if (op == 0x52 || op == 0x54) {
+                FieldRef ref = dex.readFieldRef(code[pc + 1] & 0xffff);
+                values.put((unit >>> 8) & 15, new Value(ref, null, values.get(unit >>> 12)));
             } else if ((op >= 0x6E && op <= 0x72) || (op >= 0x74 && op <= 0x78)) {
-                // invoke-* (35c) and invoke-*/range (3rc): method_idx in code[pc + 1]
-                int methodIdx = code[pc + 1] & 0xFFFF;
-                boolean isStatic = (op == 0x71 || op == 0x77);
-                calls.add(dex.readMethodRef(methodIdx, isStatic));
+                MethodRef call = dex.readMethodRef(code[pc + 1] & 0xffff, op == 0x71 || op == 0x77);
+                calls.add(call);
+                boolean range = op >= 0x74;
+                int n = range ? unit >>> 8 : unit >>> 12;
+                int regs = code[pc + 2] & 0xffff;
+                if (!call.isStatic() && n == 3 && call.matchesSignature("V", "I", "I")) {
+                    twoArgumentCalls.add(new CallSite(call,
+                            values.get(range ? regs + 1 : (regs >>> 4) & 15),
+                            values.get(range ? regs + 2 : (regs >>> 8) & 15)));
+                }
+                pending = !call.isStatic() && n == 1 && call.paramDescriptors().isEmpty()
+                        ? new Value(null, call, values.get(range ? regs : regs & 15)) : null;
+                pc += 3;
+                continue;
+            } else {
+                if (op >= 0x67 && op <= 0x6D) {
+                    staticWrites.add(dex.readFieldRef(code[pc + 1] & 0xffff));
+                }
+                values.clear(); // Do not infer through arithmetic, unknown writes or branches.
             }
+            pending = null;
 
             int width = opcodeWidth(op);
             if (width <= 0) break;
             pc += width;
         }
-        return new ScanResult(calls, staticWrites);
+        return new ScanResult(calls, staticWrites, twoArgumentCalls);
     }
 
     /** Dalvik instruction length in 16-bit code units for opcodes 0x00..0xFF. */

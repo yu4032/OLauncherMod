@@ -24,6 +24,7 @@ import java.util.Set;
  */
 final class ModuleConfigStore {
     static final String GRID_FILE = "launcher_grid";
+    static final String FOLDER_LAYOUT_FILE = FolderLayoutConfig.FILE_NAME;
     static final String MARGINS_FILE = "launcher_workspace_margins";
     static final String DOCK_FILE = "launcher_dock_offset";
     static final String INDICATOR_OFFSET_FILE = IndicatorOffsetConfig.FILE_NAME;
